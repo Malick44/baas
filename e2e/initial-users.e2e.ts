@@ -33,10 +33,19 @@ describe("initial users in the dashboard", { skip: !ADMIN && "set BAAS_TEST_PG_U
     await page.goto(`${base}/#/team`);
     await page.fill("#login-email", cfg[role].email);
     await page.fill("#login-password", cfg[role].password);
-    await page.click("#remember-member");
+    assert.equal(await page.locator("#remember-member").count(), 0);
     await page.click("#signin-member");
     await page.waitForSelector("#required-password-form");
     assert.equal(await page.locator("#project-grid, .appbar").count(), 0);
+    // An independently opened tab should not inherit the signed-in tab's session.
+    const other = await context.newPage();
+    try {
+      await other.goto(base);
+      await other.waitForSelector("#member-form");
+      assert.equal(await other.locator("#required-password-form, #project-grid").count(), 0);
+    } finally {
+      await other.close();
+    }
     await page.reload();
     await page.waitForSelector("#required-password-form");
     await page.goto(`${base}/#/p/${"0".repeat(20)}/overview`);
