@@ -414,6 +414,18 @@ describe("platform ops", { skip: !ADMIN && "set BAAS_TEST_PG_URL" }, () => {
       assert.equal(r.status, 200);
       assert.match(String(r.headers["content-security-policy"]), /default-src 'self'/);
       assert.equal(r.headers["x-frame-options"], "DENY");
+      assert.equal(r.headers["cache-control"], "no-store");
+      const version = r.text.match(/src="\/dashboard\/([a-f0-9]{24})\/app\.js"/)?.[1];
+      assert.ok(version);
+      assert.ok(r.text.includes(`href="/dashboard/${version}/style.css"`));
+      for (const file of ["app.js", "qr.js", "session.js", "style.css"]) {
+        const asset = await t.api("GET", `/dashboard/${version}/${file}`);
+        assert.equal(asset.status, 200);
+        assert.match(String(asset.headers["cache-control"]), /immutable/);
+        if (file === "app.js") assert.ok(asset.text.includes("Open authenticator app"));
+      }
+      assert.equal((await t.api("GET", "/dashboard/obsolete/app.js")).status, 404);
+      assert.equal((await t.api("GET", `/dashboard/${version}/index.html`)).status, 404);
       assert.equal((await t.api("GET", "/dashboard/app.js")).status, 200);
       for (const f of ["..%2Fpackage.json", "%2e%2e%2f%2e%2e%2fetc%2fpasswd", "secrets.txt", "index.html%00"]) assert.equal((await t.api("GET", `/dashboard/${f}`)).status, 404, f);
     });

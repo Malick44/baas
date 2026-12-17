@@ -1,4 +1,4 @@
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import type { ProjectAdmin } from "./admin-sql.js";
@@ -609,18 +609,37 @@ export function buildApi(control: ControlPlane, bootstrapToken: string, ops: Api
   if (ops.dashboardDir) {
     const dir = ops.dashboardDir;
     const types: Record<string, string> = { "index.html": "text/html; charset=utf-8", "app.js": "text/javascript; charset=utf-8", "qr.js": "text/javascript; charset=utf-8", "session.js": "text/javascript; charset=utf-8", "style.css": "text/css; charset=utf-8" };
-    const serve = async (file: string, reply: import("fastify").FastifyReply) => {
-      if (!Object.hasOwn(types, file)) throw new HttpError(404, "not found");
+    // Snapshot the whole module graph once. Relative imports like ./qr.js inherit
+    // the same versioned directory as app.js, even behind a caching proxy.
+    const assets = new Map<string, Buffer>();
+    let version: string;
+    app.addHook("onReady", async () => {
+      const hash = createHash("sha256");
+      for (const file of Object.keys(types)) {
+        const data = await readFile(`${dir}/${file}`);
+        hash.update(`${file}:${data.length}:`).update(data);
+        assets.set(file, data);
+      }
+      version = hash.digest("hex").slice(0, 24);
+      const html = assets.get("index.html")!.toString("utf8");
+      assets.set("index.html", Buffer.from(html.replaceAll("/dashboard/", `/dashboard/${version}/`)));
+    });
+    const serve = (file: string, reply: import("fastify").FastifyReply, requested?: string) => {
+      const data = assets.get(file);
+      if (!data || (requested !== undefined && (requested !== version || file === "index.html")))
+        throw new HttpError(404, "not found");
       return reply
         .header("content-type", types[file]!)
-        .header("cache-control", "no-cache")
+        .header("cache-control", requested ? "public, max-age=31536000, immutable" : "no-store")
         .header("x-content-type-options", "nosniff")
         .header("x-frame-options", "DENY")
         .header("content-security-policy", "default-src 'self'; connect-src *; img-src 'self' data:; style-src 'self'; frame-ancestors 'none'")
-        .send(await readFile(`${dir}/${file}`));
+        .send(data);
     };
     app.get("/", (_req, reply) => serve("index.html", reply));
     app.get<{ Params: { file: string } }>("/dashboard/:file", (req, reply) => serve(req.params.file, reply));
+    app.get<{ Params: { version: string; file: string } }>("/dashboard/:version/:file",
+      (req, reply) => serve(req.params.file, reply, req.params.version));
   }
   return app;
 }
