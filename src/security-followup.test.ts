@@ -378,3 +378,13 @@ test("H3 dashboard QR byte matrices match independent Model 2 M references", asy
   assert.throws(() => qrMatrix("x".repeat(2332)), RangeError);
   assert.throws(() => enrollmentQr("unrelated"), /Unsupported/);
 });
+
+test("H10/M11 missing backup executable leaves no live deadline behind", async t => {
+  const root = await mkdtemp(join(tmpdir(), "baas-no-tool-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const service = new BackupService(stub({}), { controlUrl: fixture, dir: root, pgBinDir: root });
+  const timers = () => process.getActiveResourcesInfo().filter(resource => resource === "Timeout").length;
+  const before = timers();
+  await assert.rejects(service.runTool("pg_dump", [], "postgresql://example.invalid/"), /could not start/);
+  assert.ok(timers() <= before, "failed spawn must not keep the process running");
+});

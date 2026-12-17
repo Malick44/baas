@@ -27,7 +27,7 @@ import { cp, chmod, chown, mkdir, readdir, readFile, rm, stat, writeFile } from 
 import { createServer } from "node:net";
 import { join } from "node:path";
 import pg from "pg";
-import { verifyStoredBackup, type BackupService } from "./backup.js";
+import { boundBackupTool, verifyStoredBackup, type BackupService } from "./backup.js";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import type { BlobStore } from "./blobs.js";
 import { MAIN } from "./clusters.js";
@@ -67,7 +67,8 @@ export type BaseBackup = { id: string; status: string; started_at: Date; finishe
 
 const run = (cmd: string, args: string[], env: Record<string, string> = {}, o: { uid?: number; gid?: number } = {}): Promise<{ out: string; err: string }> =>
   new Promise((resolve, reject) => {
-    const p = spawn(cmd, args, { env: { PATH: process.env.PATH ?? "", ...env }, timeout: 30 * 60_000, killSignal: "SIGKILL", stdio: ["ignore", "pipe", "pipe"], ...(o.uid !== undefined ? { uid: o.uid, gid: o.gid } : {}) });
+    const p = spawn(cmd, args, { env: { PATH: process.env.PATH ?? "", ...env }, stdio: ["ignore", "pipe", "pipe"], ...(o.uid !== undefined ? { uid: o.uid, gid: o.gid } : {}) });
+    boundBackupTool(p);
     let out = "", err = "";
     p.stdout.on("data", (d) => (out = (out + d).slice(-65536)));
     p.stderr.on("data", (d) => (err = (err + d).slice(-4096)));

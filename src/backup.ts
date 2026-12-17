@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { mkdir, rm, stat } from "node:fs/promises";
@@ -8,6 +8,15 @@ import { DiskStore, type BlobStore } from "./blobs.js";
 import { ControlPlane, HttpError, type Principal } from "./control.js";
 import { planOf } from "./plans.js";
 import { AUTH_EXTRAS_SQL, dbNameOf, urlFor } from "./provision.js";
+
+// Node's spawn timeout can stay alive on ENOENT because a failed spawn has no exit event.
+export function boundBackupTool(child: ChildProcess) {
+  child.once("spawn", () => {
+    const deadline = setTimeout(() => child.kill("SIGKILL"), 30 * 60_000);
+    deadline.unref();
+    child.once("exit", () => clearTimeout(deadline));
+  });
+}
 
 export type BackupOptions = {
   dir: string;
@@ -69,9 +78,8 @@ export class BackupService {
     const u = new URL(adminUrl);
     const full = ["-h", u.hostname, "-p", u.port || "5432", "-U", decodeURIComponent(u.username), ...args];
     return new Promise((resolve, reject) => {
-      const p = spawn(this.bin(cmd), full, { env: { PGPASSWORD: decodeURIComponent(u.password), PATH: process.env.PATH ?? "" }, timeout: 30 * 60_000, killSignal: "SIGKILL", stdio: ["ignore", "ignore", "ignore"] });
-
-
+      const p = spawn(this.bin(cmd), full, { env: { PGPASSWORD: decodeURIComponent(u.password), PATH: process.env.PATH ?? "" }, stdio: ["ignore", "ignore", "ignore"] });
+      boundBackupTool(p);
       p.on("error", (e) => reject(new Error(`${cmd} could not start: ${e.message}`)));
       p.on("close", (code) => (code === 0 ? resolve() : reject(new Error(`${cmd} failed (${code})`))));
     });
