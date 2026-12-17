@@ -101,8 +101,9 @@ sql "create table public.todos (id serial primary key, owner uuid default auth.u
 CODE=$(gw GET /rest/v1/todos -H "apikey: $ANON" -o /dev/null -w '%{http_code}'); [ "$CODE" = 401 ] || [ "$CODE" = 403 ] || [ "$CODE" = 404 ] || fail "anon read answered $CODE"; echo "ok  anon cannot read a new table ($CODE)"
 
 step "auth"
-SIGNUP=$(gw POST /auth/v1/signup -H "apikey: $ANON" -H 'content-type: application/json' -d '{"email":"smoke@example.com","password":"smoke-password-1"}')
-USER_TOKEN=$(jq -r .access_token <<<"$SIGNUP"); [ "$USER_TOKEN" != null ] || fail "sign-up gave no session: $SIGNUP"; echo "ok  sign-up"
+SMOKE_LOGIN='{"email":"smoke@example.com","password":"smoke-password-1"}'
+SIGNUP=$(gw POST /auth/v1/signup -H "apikey: $ANON" -H 'content-type: application/json' -d "$SMOKE_LOGIN")
+USER_TOKEN=$(jq -r .access_token <<<"$SIGNUP"); [ "$USER_TOKEN" != null ] || fail "sign-up gave no session"; echo "ok  sign-up"
 expect "insert as the user" 201 "$(gw POST /rest/v1/todos -H "apikey: $ANON" -H "authorization: Bearer $USER_TOKEN" -H 'content-type: application/json' -d '{"title":"from the smoke test"}' -o /dev/null -w '%{http_code}')"
 expect "the user reads their row" "from the smoke test" "$(gw GET /rest/v1/todos -H "apikey: $ANON" -H "authorization: Bearer $USER_TOKEN" | jq -r '.[0].title')"
 SECOND=$(gw POST /auth/v1/signup -H "apikey: $ANON" -H 'content-type: application/json' -d '{"email":"other@example.com","password":"smoke-password-1"}' | jq -r .access_token)
@@ -136,7 +137,12 @@ expect "the later row exists" 1 "$(sql "select count(*) from public.todos where 
 api -fS -XPOST "http://127.0.0.1:$API_PORT/v1/projects/$REF/backups/$BACKUP_ID/restore" -d "{}" >/dev/null
 expect "restore removes what came after the backup" 0 "$(sql "select count(*) from public.todos where title = 'written after the backup'" | jq -r '.results[0].rows[0][0]')"
 expect "restore keeps what was in the backup" 1 "$(sql "select count(*) from public.todos where title = 'from the smoke test'" | jq -r '.results[0].rows[0][0]')"
-expect "the project still serves requests after a restore" 200 "$(gw GET /rest/v1/todos -H "apikey: $ANON" -H "authorization: Bearer $USER_TOKEN" -o /dev/null -w '%{http_code}')"
+check_restored_session() {
+  expect "restore revokes the old session" 401 "$(gw GET /rest/v1/todos -H "apikey: $ANON" -H "authorization: Bearer $USER_TOKEN" -o /dev/null -w '%{http_code}')"
+  USER_TOKEN=$(gw POST '/auth/v1/token?grant_type=password' -H "apikey: $ANON" -H 'content-type: application/json' -d "$SMOKE_LOGIN" | jq -er '.access_token // empty') || fail "sign-in after restore failed"
+  expect "fresh session reads the restored row" "from the smoke test" "$(gw GET /rest/v1/todos -H "apikey: $ANON" -H "authorization: Bearer $USER_TOKEN" | jq -r '.[0].title')"
+}
+check_restored_session
 
 if [ "${SMOKE_PITR:-}" = 1 ] || [ "${SMOKE_PITR:-}" = shared ]; then
   step "point-in-time recovery"
@@ -154,6 +160,7 @@ if [ "${SMOKE_PITR:-}" = 1 ] || [ "${SMOKE_PITR:-}" = shared ]; then
   [ "$(jq -r .safety_backup <<<"$RESTORED")" != null ] || fail "restore answered: $RESTORED"; echo "ok  restore to $MOMENT"
   expect "rows after the moment are gone" 2 "$(sql "select count(*) from public.ledger" | jq -r '.results[0].rows[0][0]')"
   expect "the dropped table is back" 1 "$(sql "select count(*) from public.todos where title = 'from the smoke test'" | jq -r '.results[0].rows[0][0]')"
+  check_restored_session
 fi
 
 if [ "${SMOKE_NODES:-}" = 2 ]; then
