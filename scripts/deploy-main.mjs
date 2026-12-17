@@ -1,43 +1,43 @@
 import { pathToFileURL } from "node:url";
 
+// Coolify's existing GitHub App watches production. Never push an untested
+// checkout or send a Coolify management credential to a workflow runner.
 export async function deployMain(env, request) {
-  const { GITHUB_EVENT_NAME, GITHUB_REF: ref, GITHUB_REPOSITORY: repository, GITHUB_SHA: sha,
-    GITHUB_API_URL, GH_TOKEN, DEPLOY_WEBHOOK_URL } = env;
-  if (GITHUB_EVENT_NAME !== "push" || ref !== "refs/heads/main" ||
-      !/^[a-f0-9]{40}$/.test(sha) || !repository || !GH_TOKEN) {
+  const { GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_REPOSITORY, GITHUB_SHA: sha, GH_TOKEN } = env;
+  if (GITHUB_EVENT_NAME !== "push" || GITHUB_REF !== "refs/heads/main" ||
+      !/^[a-f0-9]{40}$/.test(sha) || !/^[\w.-]+\/[\w.-]+$/.test(GITHUB_REPOSITORY) || !GH_TOKEN) {
     throw new Error("Missing or invalid main push context");
   }
-  if (!URL.canParse(DEPLOY_WEBHOOK_URL)) throw new Error("Configure DEPLOY_WEBHOOK_URL");
-  const hook = new URL(DEPLOY_WEBHOOK_URL);
-  if (hook.protocol !== "https:" || hook.username || hook.password || hook.hash) {
-    throw new Error("Expected an HTTPS deployment webhook without userinfo or fragment");
+
+  async function branch(name, update = false) {
+    const path = update ? "refs" : "ref";
+    const result = await request(`https://api.github.com/repos/${GITHUB_REPOSITORY}/git/${path}/heads/${name}`, {
+      method: update ? "PATCH" : "GET",
+      headers: { authorization: `Bearer ${GH_TOKEN}`, "content-type": "application/json" },
+      redirect: "error", signal: AbortSignal.timeout(15000),
+      body: update ? JSON.stringify({ sha, force: false }) : undefined,
+    });
+    if (!result.ok) throw new Error(`GitHub ${name} ref request failed (HTTP ${result.status})`);
+    const data = await result.json();
+    if (data.ref !== "refs/heads/" + name || !/^[a-f0-9]{40}$/.test(data.object?.sha)) {
+      throw new Error("Unexpected GitHub branch response");
+    }
+    return data.object.sha;
   }
 
-  // A rerun or an environment approval can happen well after the original tests.
-  const current = await request(`${GITHUB_API_URL}/repos/${repository}/git/ref/heads/main`, {
-    headers: { authorization: `Bearer ${GH_TOKEN}` },
-    redirect: "error", signal: AbortSignal.timeout(15000),
-  });
-  if (!current.ok) throw new Error("Cannot verify main");
-  const head = (await current.json()).object?.sha;
-  if (!/^[a-f0-9]{40}$/.test(head)) throw new Error("Invalid branch response");
-  if (head !== sha) return "Skipped superseded revision";
-
-  const result = await request(hook, {
-    method: "POST", redirect: "error", signal: AbortSignal.timeout(60000),
-    headers: { "content-type": "application/json", "idempotency-key": sha },
-    body: JSON.stringify({ repository, ref, sha }),
-  });
-  if (!result.ok) throw new Error("Deployment request rejected");
-  return "Deployment request accepted for " + sha;
+  // The release branch must already exist. Divergence requires operator review.
+  const production = await branch("production");
+  if (await branch("main") !== sha) return "Skipped superseded revision";
+  if (production === sha) return "Already promoted " + sha;
+  if (await branch("production", true) !== sha) throw new Error("Unexpected promoted revision");
+  return "Promoted to production for Coolify deployment: " + sha;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     console.log(await deployMain(process.env, fetch));
   } catch {
-    // Fetch errors and response bodies may contain the private webhook URL.
-    console.error("Deployment request failed. Check configuration, branch access and receiver status before retrying.");
+    console.error("Production promotion failed. Check main and production refs, permissions and branch rules.");
     process.exitCode = 1;
   }
 }

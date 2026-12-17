@@ -170,15 +170,11 @@ See the [security fix tracker](SECURITY_FIX_PLAN.md) for outstanding risks and r
 
 ### Automatic deployment from main
 
-The [CI workflow](.github/workflows/ci.yml) waits for both the test job and Compose smoke tests. Pull requests cannot deploy. Main runs share a concurrency group so a newer push does not interrupt a deployment already in progress. The [handoff](scripts/deploy-main.mjs) skips superseded commits, including stale reruns.
+After the test and Compose smoke jobs succeed on a push to `main`, the [CI workflow](.github/workflows/ci.yml) uses the `main-deploy` environment. Only this job receives repository write permission. The [promotion script](scripts/deploy-main.mjs) checks that the tested SHA still matches the tip of `main` and fast-forwards the existing `production` branch. It skips stale or duplicate promotions and refuses divergent history. Run `node --test scripts/deploy-main.test.mjs` for offline tests.
 
-1. Choose a deployment service that builds from an exact Git revision. Configure its authenticated HTTPS hook to accept JSON fields `repository`, `ref` and `sha`. The URL itself must authorize the request. Restrict the receiver to this repository and `refs/heads/main`. Deduplicate the `Idempotency-Key` header (the commit SHA), serialize rollouts and recheck the current branch head before switching traffic. A hook that simply pulls the latest branch or image can deploy untested code.
-2. In GitHub Actions, configure the **main-deploy** environment for the main branch and store the private URL as the environment secret `DEPLOY_WEBHOOK_URL`. Never put it in source or logs. Disable any separate deployment triggered directly by a push.
-3. Before enabling, follow the migration and recovery requirements below. Set the **repository** Actions variable `MAIN_DEPLOY_ENABLED` to `true` to enable future main deployments. Remove it to stop future requests. The environment can require approval if desired.
+Coolify's GitHub App receives the push webhook for `production` and deploys that revision. Keep automatic deployments on this branch only. Direct pushes to `production` bypass CI. Never push to it manually. GitHub stores no Coolify credential for this workflow. The repository variable `MAIN_DEPLOY_ENABLED=true` enables promotion. Removing it pauses future promotions. It does not stop an in-progress deployment.
 
-The receiver must accept the POST within 60 seconds without redirecting. A successful job confirms HTTP acceptance only. Check rollout health and the running SHA at the receiver. After a timeout check its status before rerunning. A rerun of an older revision will skip deployment. To roll back, use a tested revert on main with a compatible database or the rehearsed recovery procedure. Tagged image releases stay independent.
-
-Run `node --test scripts/deploy-main.test.mjs` for offline handoff tests.
+A successful promotion confirms the Git ref update. Verify the deployment SHA and container health in Coolify. If delivery fails, verify the production SHA before redeploying from Coolify. For rollback use a tested revert on main with a compatible database or restore the matching snapshot. Tag releases remain independent.
 
 ### P0 compatibility changes
 
