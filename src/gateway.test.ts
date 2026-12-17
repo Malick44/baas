@@ -1,3 +1,5 @@
+import bcrypt from "bcrypt";
+import { scryptSync } from "node:crypto";
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { signJwt } from "./keys.js";
@@ -207,8 +209,42 @@ describe("data plane: rest + auth", { skip: !ADMIN && "set BAAS_TEST_PG_URL" }, 
 
     it("stores passwords hashed", async () => {
       const [row] = await h.sql(a, "SELECT encrypted_password FROM auth.users WHERE email = 'flow@example.com'");
-      assert.match(row.encrypted_password, /^scrypt\$/);
+      assert.match(row.encrypted_password, /^\$argon2id\$/);
       assert.ok(!row.encrypted_password.includes("secret123"));
+    });
+
+    it("upgrades imported bcrypt only on successful email login and retains the identity", async () => {
+      const email = "imported@example.com";
+      const password = "short";
+      const original = await bcrypt.hash(password, 4);
+      const [row] = await h.sql(a, "INSERT INTO auth.users (email, encrypted_password, email_confirmed_at) VALUES ($1,$2,NULL) RETURNING id", [email, original]);
+      const stored = async () => (await h.sql(a, "SELECT encrypted_password FROM auth.users WHERE id = $1", [row.id]))[0].encrypted_password;
+      const login = (pw: string) => h.call(a, "POST", "/auth/v1/token?grant_type=password", { key: a.anon, body: { email, password: pw } });
+      assert.equal((await login(password)).status, 400);
+      await h.sql(a, "UPDATE auth.users SET email_confirmed_at = now() WHERE id = $1", [row.id]);
+      assert.equal((await login("wrong")).status, 400);
+      assert.equal(await stored(), original);
+      const result = await login(password);
+      assert.equal(result.status, 200);
+      assert.equal(result.json.user.id, row.id);
+      assert.equal(result.json.user.encrypted_password, undefined);
+      const upgraded = await stored();
+      assert.match(upgraded, /^\$argon2id\$/);
+      assert.equal((await login(password)).status, 200);
+      assert.equal(await stored(), upgraded);
+    });
+
+    it("upgrades BaaS scrypt on confirmed phone login", async () => {
+      const phone = "+14155550187";
+      const password = "legacy-phone";
+      const salt = Buffer.alloc(16, 8);
+      const original = ["scrypt", salt.toString("base64url"), scryptSync(password, salt, 32).toString("base64url")].join("$");
+      await h.sql(a, "INSERT INTO auth.users (phone, phone_confirmed_at, encrypted_password) VALUES ($1,now(),$2)", [phone, original]);
+      const login = () => h.call(a, "POST", "/auth/v1/token?grant_type=password", { key: a.anon, body: { phone, password } });
+      assert.equal((await login()).status, 200);
+      const [row] = await h.sql(a, "SELECT encrypted_password FROM auth.users WHERE phone = $1", [phone]);
+      assert.match(row.encrypted_password, /^\$argon2id\$/);
+      assert.equal((await login()).status, 200);
     });
 
     it("rotates refresh tokens and ends the session when one is replayed", async () => {

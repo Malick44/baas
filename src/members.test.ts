@@ -1,3 +1,4 @@
+import bcrypt from "bcrypt";
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { MemoryMailer } from "./mailer.js";
@@ -278,9 +279,28 @@ describe("member password reset and authenticator", { skip: !ADMIN && "set BAAS_
       assert.equal((await t.api("GET", "/v1/members", { token: owner.token })).json.members.find((x: any) => x.id === m.id).mfa, true);
     });
 
+    it("a pending rehash cannot undo a password reset", async () => {
+      const email = "reset-during-login@example.com";
+      const m = await join(owner.token, email, "developer");
+      const { secret } = await enableMfa(m.token);
+      const pool = t.platform.control.pool;
+      await pool.query("UPDATE members SET password_hash = $1 WHERE id = $2", [await bcrypt.hash(PW, 4), m.id]);
+      const ticket = (await login(email, PW)).json.mfa_token;
+      assert.ok(ticket);
+      const reset = await bcrypt.hash("replacement-password", 4);
+      await pool.query("UPDATE members SET password_hash = $1 WHERE id = $2", [reset, m.id]);
+      const result = await t.api("POST", "/v1/auth/mfa", { body: { mfa_token: ticket, code: codeFor(secret, now() + 1) } });
+      assert.equal(result.status, 401);
+      assert.equal((await pool.query("SELECT password_hash FROM members WHERE id = $1", [m.id])).rows[0].password_hash, reset);
+    });
+
     it("needs the code after the password, and a code works once", async () => {
       const m = await join(owner.token, "login2fa@example.com", "admin");
       const { secret } = await enableMfa(m.token);
+      const pool = t.platform.control.pool;
+      const original = await bcrypt.hash(PW, 4);
+      await pool.query("UPDATE members SET password_hash = $1 WHERE id = $2", [original, m.id]);
+      const stored = async () => (await pool.query("SELECT password_hash FROM members WHERE id = $1", [m.id])).rows[0].password_hash;
       const first = await login("login2fa@example.com", PW);
       assert.equal(first.status, 200);
       assert.equal(first.json.mfa_required, true);
@@ -289,7 +309,9 @@ describe("member password reset and authenticator", { skip: !ADMIN && "set BAAS_
       const mfa = (token: string, code: string) => t.api("POST", "/v1/auth/mfa", { body: { mfa_token: token, code } });
       assert.equal((await mfa(first.json.mfa_token, "000000")).status, 401);
       assert.equal((await mfa("baasmfa_nonsense", codeFor(secret, now() + 1))).status, 401);
+      assert.equal(await stored(), original, "wrong second factor must not change the password hash");
       const ok = await mfa(first.json.mfa_token, codeFor(secret, now() + 1));
+      assert.match(await stored(), /^\$argon2id\$/);
       assert.equal(ok.status, 200, ok.text);
       assert.equal((await t.api("GET", "/v1/me", { token: ok.json.token })).json.member.email, "login2fa@example.com");
       assert.equal((await mfa(first.json.mfa_token, codeFor(secret, now() + 1))).status, 401, "the ticket is used up");

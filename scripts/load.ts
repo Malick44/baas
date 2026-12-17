@@ -38,7 +38,7 @@ const work: Work[] = [
   { name: "REST select (20 rows)", fn: () => req("GET", "/rest/v1/items?limit=20&order=id", { apikey: p.anon }) },
   { name: "REST select by pk", fn: (i) => req("GET", `/rest/v1/items?id=eq.${1 + (i % 2000)}`, { apikey: p.anon }) },
   { name: "REST insert (RLS check)", fn: (i) => req("POST", "/rest/v1/items", { apikey: p.anon, authorization: `Bearer ${user.access_token}`, "content-type": "application/json" }, JSON.stringify({ body: `n${i}` })) },
-  { name: "Auth: password login (scrypt)", fn: () => req("POST", "/auth/v1/token?grant_type=password", { apikey: p.anon, "content-type": "application/json" }, JSON.stringify({ email: "load@example.com", password: "secret123" })) },
+  { name: "Auth: password login (Argon2id)", fn: () => req("POST", "/auth/v1/token?grant_type=password", { apikey: p.anon, "content-type": "application/json" }, JSON.stringify({ email: "load@example.com", password: "secret123" })) },
   { name: "Storage: public download (2 KB)", fn: () => req("GET", "/storage/v1/object/public/b/f.txt", {}) },
   { name: "Function: cold process per call", fn: () => req("POST", "/functions/v1/echo", {}) },
 ];

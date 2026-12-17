@@ -1,6 +1,7 @@
+import type pg from "pg";
 import { createHash, randomBytes } from "node:crypto";
 import { guard } from "./pgguard.js";
-import { hashPassword, verifyPassword } from "./authsvc.js";
+import { hashPassword, needsPasswordRehash, verifyPassword } from "./passwords.js";
 import { MemoryLimits, type Limits } from "./limits.js";
 import { NoMailer, type Mailer } from "./mailer.js";
 import { matchStep, newSecret, otpauthUri } from "./totp.js";
@@ -24,6 +25,8 @@ const RESET_COOLDOWN_MS = 60_000;
 
 export type Session = { token: string; expires_at: string; member: MemberView };
 export type MemberView = { id: string; email: string; name: string | null; role: Role; must_change_password: boolean; mfa?: boolean };
+
+type LoginMember = MemberView & { org_id: string; password_hash: string };
 
 const view = (r: { id: string; email: string; name: string | null; role: Role; must_change_password?: boolean }): MemberView => ({ id: r.id, email: r.email, name: r.name, role: r.role, must_change_password: r.must_change_password === true });
 
@@ -62,11 +65,38 @@ export class Members {
     return this.limits.hit(`member-fail:${key}`, FAIL_WINDOW_MS);
   }
 
-  private async session(m: MemberView & { org_id: string }): Promise<Session> {
+  private async lockedLogin<T>(id: string, run: (c: pg.PoolClient, m: LoginMember) => Promise<T>): Promise<T> {
+    const c = await this.pool.connect();
+    let discard = false;
+    const unguard = guard(c, () => { discard = true; });
+    try {
+      await c.query("BEGIN");
+      const m = (await c.query<LoginMember>(`SELECT id, org_id, email, name, role, password_hash, must_change_password FROM members WHERE id = $1 FOR UPDATE`, [id])).rows[0];
+      if (!m) throw new HttpError(401, "start sign-in again");
+      const result = await run(c, m);
+      await c.query("COMMIT");
+      return result;
+    } catch (err) {
+      await c.query("ROLLBACK").catch(() => { discard = true; });
+      throw err;
+    } finally {
+      unguard();
+      c.release(discard);
+    }
+  }
+
+  private async finishLogin(c: pg.PoolClient, m: LoginMember, upgrade: string | null, mfa: boolean) {
+    if (upgrade) await c.query("UPDATE members SET password_hash = $1 WHERE id = $2", [upgrade, m.id]);
+    await c.query(`INSERT INTO audit_log (org_id, actor, action, target, meta) VALUES ($1, $2, 'member.login', $3, $4)`,
+      [m.org_id, `member:${m.id}`, m.id, mfa ? { mfa: true } : {}]);
+    return this.session(m, c);
+  }
+
+  private async session(m: MemberView & { org_id: string }, db: pg.PoolClient | pg.Pool = this.pool): Promise<Session> {
     const token = `baas_${randomBytes(32).toString("base64url")}`;
     const expires = new Date(Date.now() + SESSION_MS);
-    await this.pool.query(`DELETE FROM api_tokens WHERE expires_at IS NOT NULL AND expires_at < now() - interval '1 day'`);
-    await this.pool.query(
+    await db.query(`DELETE FROM api_tokens WHERE expires_at IS NOT NULL AND expires_at < now() - interval '1 day'`);
+    await db.query(
       `INSERT INTO api_tokens (org_id, name, role, token_hash, member_id, expires_at) VALUES ($1, 'session', $2, $3, $4, $5)`,
       [m.org_id, m.role, hash(token), m.id, expires],
     );
@@ -83,16 +113,20 @@ export class Members {
       await this.fail(key);
       throw new HttpError(401, "invalid email or password");
     }
-    if ((await this.pool.query(`SELECT 1 FROM member_factors WHERE member_id = $1 AND status = 'verified'`, [m.id])).rowCount) {
-      // A correct password is only half of signing in. Failures at the second step still count against this address.
-      const ticket = `baasmfa_${randomBytes(24).toString("base64url")}`;
-      await this.pool.query(`DELETE FROM member_mfa_tickets WHERE member_id = $1 OR expires_at < now()`, [m.id]);
-      await this.pool.query(`INSERT INTO member_mfa_tickets (member_id, token_hash, expires_at) VALUES ($1, $2, $3)`, [m.id, hash(ticket), new Date(Date.now() + TICKET_MS)]);
-      return { mfa_required: true, mfa_token: ticket };
-    }
-    await this.limits.clear(`member-fail:${key}`);
-    await this.control.audit(`member:${m.id}`, m.org_id, "member.login", m.id);
-    return this.session(m);
+    const upgrade = needsPasswordRehash(m.password_hash) ? await hashPassword(password) : null;
+    const result = await this.lockedLogin<Session | MfaChallenge>(m.id, async (c, current) => {
+      if (current.password_hash !== m.password_hash || current.email !== m.email) throw new HttpError(401, "start sign-in again");
+      if ((await c.query("SELECT 1 FROM member_factors WHERE member_id = $1 AND status = 'verified'", [m.id])).rowCount) {
+        const ticket = `baasmfa_${randomBytes(24).toString("base64url")}`;
+        await c.query("DELETE FROM member_mfa_tickets WHERE member_id = $1 OR expires_at < now()", [m.id]);
+        await c.query(`INSERT INTO member_mfa_tickets (member_id, token_hash, expires_at, credential_tag, pending_password_hash)
+          VALUES ($1, $2, $3, $4, $5)`, [m.id, hash(ticket), new Date(Date.now() + TICKET_MS), hash(m.password_hash), upgrade]);
+        return { mfa_required: true, mfa_token: ticket };
+      }
+      return this.finishLogin(c, current, upgrade, false);
+    });
+    if ("token" in result) await this.limits.clear(`member-fail:${key}`);
+    return result;
   }
 
   /** Second step of signing in: an authenticator code, or one of the recovery codes. */
@@ -102,30 +136,37 @@ export class Members {
       `UPDATE member_mfa_tickets SET attempts = attempts + 1 WHERE token_hash = $1 AND expires_at > now() AND attempts < $2 RETURNING id, member_id`, [hash(ticket), TICKET_TRIES])).rows[0];
     if (!t) throw new HttpError(401, "this sign-in has expired; start again");
     const m = (await this.pool.query(`SELECT id, org_id, email, name, role, must_change_password FROM members WHERE id = $1`, [t.member_id])).rows[0];
+    if (!m) throw new HttpError(401, "start sign-in again");
     const key = m.email.toLowerCase();
     if (await this.throttled(key)) throw new HttpError(429, "too many failed sign-ins; try again in a few minutes", { "retry-after": "900" });
-    if (!(await this.checkSecondFactor(t.member_id, code))) {
+    const result = await this.lockedLogin(m.id, async (c, current) => {
+      const pending = (await c.query(`SELECT credential_tag, pending_password_hash FROM member_mfa_tickets
+        WHERE id = $1 AND member_id = $2 AND expires_at > now() FOR UPDATE`, [t.id, current.id])).rows[0];
+      if (!pending || pending.credential_tag !== hash(current.password_hash)) throw new HttpError(401, "this sign-in has expired; start again");
+      if (!(await this.checkSecondFactor(current.id, code, c))) return null;
+      await c.query("DELETE FROM member_mfa_tickets WHERE member_id = $1", [current.id]);
+      return this.finishLogin(c, current, pending.pending_password_hash, true);
+    });
+    if (!result) {
       await this.fail(key);
       throw new HttpError(401, "that code is not right");
     }
-    await this.pool.query(`DELETE FROM member_mfa_tickets WHERE member_id = $1`, [t.member_id]);
     await this.limits.clear(`member-fail:${key}`);
-    await this.control.audit(`member:${m.id}`, m.org_id, "member.login", m.id, { mfa: true });
-    return this.session(m);
+    return result;
   }
 
   /** True if the code is a current authenticator code that was not used before, or an unused recovery code (which it spends). */
-  private async checkSecondFactor(memberId: string, raw: string): Promise<boolean> {
+  private async checkSecondFactor(memberId: string, raw: string, db: pg.PoolClient | pg.Pool = this.pool): Promise<boolean> {
     const code = raw.trim().replace(/\s/g, "");
-    const f = (await this.pool.query(`SELECT secret_enc, last_used_step FROM member_factors WHERE member_id = $1 AND status = 'verified'`, [memberId])).rows[0];
+    const f = (await db.query(`SELECT secret_enc, last_used_step FROM member_factors WHERE member_id = $1 AND status = 'verified'`, [memberId])).rows[0];
     if (!f || !this.opts.vault) return false;
     if (/^\d{6}$/.test(code)) {
       const step = matchStep(this.opts.vault.open(f.secret_enc, `member:${memberId}`), code, Date.now(), Number(f.last_used_step));
       if (step === null) return false;
       // Only one of two racing requests with the same code can move the step forward.
-      return !!(await this.pool.query(`UPDATE member_factors SET last_used_step = $2 WHERE member_id = $1 AND last_used_step < $2`, [memberId, step])).rowCount;
+      return !!(await db.query(`UPDATE member_factors SET last_used_step = $2 WHERE member_id = $1 AND last_used_step < $2`, [memberId, step])).rowCount;
     }
-    return !!(await this.pool.query(`UPDATE member_recovery_codes SET used_at = now() WHERE member_id = $1 AND code_hash = $2 AND used_at IS NULL`, [memberId, hash(code.toLowerCase())])).rowCount;
+    return !!(await db.query(`UPDATE member_recovery_codes SET used_at = now() WHERE member_id = $1 AND code_hash = $2 AND used_at IS NULL`, [memberId, hash(code.toLowerCase())])).rowCount;
   }
 
   async logout(p: Principal): Promise<void> {

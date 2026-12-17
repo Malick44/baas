@@ -1,5 +1,5 @@
-import { createHmac, randomBytes, randomInt, scrypt, timingSafeEqual, createHash, randomUUID } from "node:crypto";
-import { promisify } from "node:util";
+import { createHmac, randomBytes, randomInt, timingSafeEqual, createHash, randomUUID } from "node:crypto";
+import { hashPassword, needsPasswordRehash, verifyPassword } from "./passwords.js";
 import pg from "pg";
 import { HttpError, type Resolved } from "./control.js";
 import { signJwt } from "./keys.js";
@@ -14,30 +14,12 @@ import type { PoolManager } from "./pools.js";
 import { AUTH_EXTRAS_SQL, urlFor } from "./provision.js";
 import type { Vault } from "./vault.js";
 
-const scryptAsync = promisify(scrypt) as (pw: string, salt: Buffer, len: number, opts: object) => Promise<Buffer>;
-const SCRYPT = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+export { hashPassword, verifyPassword };
 
 export class AuthError extends HttpError {
   constructor(status: number, readonly errorCode: string, message: string) {
     super(status, message);
   }
-}
-
-export async function hashPassword(pw: string): Promise<string> {
-  const salt = randomBytes(16);
-  const h = await scryptAsync(pw, salt, 32, SCRYPT);
-  return `scrypt$${salt.toString("base64url")}$${h.toString("base64url")}`;
-}
-
-export async function verifyPassword(pw: string, stored: string | null): Promise<boolean> {
-  // Perform the same expensive work for missing accounts without creating a password hash at import.
-  const [alg, salt, hash] = stored === null
-    ? ["scrypt", Buffer.alloc(16).toString("base64url"), Buffer.alloc(32).toString("base64url")]
-    : stored.split("$");
-  if (alg !== "scrypt" || !salt || !hash) return false;
-  const h = await scryptAsync(pw, Buffer.from(salt, "base64url"), 32, SCRYPT);
-  const want = Buffer.from(hash, "base64url");
-  return h.length === want.length && timingSafeEqual(h, want) && stored !== null;
 }
 
 const hashToken = (t: string) => createHash("sha256").update(t).digest("hex");
@@ -98,7 +80,7 @@ class Attempts {
 }
 
 /**
- * scrypt runs on the shared libuv threadpool, so one project's login storm could delay everyone's file and DNS work.
+ * Password hashing runs on the shared libuv threadpool, so one project's login storm could delay everyone's file and DNS work.
  * Bound how many password hashes may run at once per project and overall; excess callers are told to retry.
  */
 class HashSlots {
@@ -228,7 +210,11 @@ export class AuthService {
     return this.pm.withRole(ref, { role: "service_role", claims: { role: "service_role" } }, (c) => fn(c));
   }
 
-  private async session(ref: string, project: Resolved, user: UserRow, aal: "aal1" | "aal2" = "aal1") {
+  private async session(ref: string, project: Resolved, user: UserRow, aal: "aal1" | "aal2" = "aal1",
+    login?: { method: "email" | "phone"; password: string }) {
+    // Derive outside the lock. Only persist after rechecking the verified row.
+    const upgrade = login && needsPasswordRehash(user.encrypted_password)
+      ? await this.slots.run(ref, () => hashPassword(login.password)) : null;
     await this.ensure(ref, project); // older projects get the columns this writes (aal) the first time
     return this.db(ref, async (c) => {
       // Recheck the credential snapshot after waiting for concurrent reset/ban transactions.
@@ -236,6 +222,14 @@ export class AuthService {
       if (!current || current.encrypted_password !== user.encrypted_password || current.email !== user.email ||
           (current.banned_until && current.banned_until > new Date()))
         throw new AuthError(400, "invalid_credentials", "Sign in again");
+      if (login) {
+        if (login.method === "phone" ? current.phone !== user.phone || !current.phone_confirmed_at : !current.email_confirmed_at)
+          throw new AuthError(400, "invalid_credentials", "Sign in again");
+        const result = upgrade
+          ? await c.query("UPDATE auth.users SET last_sign_in_at = now(), encrypted_password = $2 WHERE id = $1 RETURNING last_sign_in_at", [user.id, upgrade])
+          : await c.query("UPDATE auth.users SET last_sign_in_at = now() WHERE id = $1 RETURNING last_sign_in_at", [user.id]);
+        current.last_sign_in_at = result.rows[0].last_sign_in_at;
+      }
       return this.issue(c, project, current, randomUUID(), aal);
     });
   }
@@ -303,7 +297,7 @@ export class AuthService {
     const key = `${ref}:${email}`;
     await this.attempts.check(key);
     const user = await this.db(ref, async (c) => (await c.query<UserRow>(`SELECT * FROM auth.users WHERE email = $1`, [email])).rows[0]);
-    const ok = await this.slots.run(ref, () => verifyPassword(password, user?.encrypted_password ?? null)); // constant work for unknown emails
+    const ok = await this.slots.run(ref, () => verifyPassword(password, user?.encrypted_password ?? null));
     if (!user || !ok) {
       await this.attempts.fail(key);
       throw new AuthError(400, "invalid_credentials", "Invalid login credentials");
@@ -311,8 +305,7 @@ export class AuthService {
     if (user.banned_until && user.banned_until > new Date()) throw new AuthError(400, "user_banned", "User is banned");
     if (!user.email_confirmed_at) throw new AuthError(400, "email_not_confirmed", "Email not confirmed");
     await this.attempts.clear(key);
-    await this.db(ref, (c) => c.query(`UPDATE auth.users SET last_sign_in_at = now() WHERE id = $1`, [user.id]));
-    return this.session(ref, project, user);
+    return this.session(ref, project, user, "aal1", { method: "email", password });
   }
 
   async refresh(ref: string, project: Resolved, body: Record<string, unknown>) {
@@ -1003,8 +996,7 @@ export class AuthService {
     if (user.banned_until && user.banned_until > new Date()) throw new AuthError(400, "user_banned", "User is banned");
     if (!user.phone_confirmed_at) throw new AuthError(400, "phone_not_confirmed", "Phone not confirmed");
     await this.attempts.clear(key);
-    await this.db(ref, (c) => c.query(`UPDATE auth.users SET last_sign_in_at = now() WHERE id = $1`, [user.id]));
-    return this.session(ref, project, user);
+    return this.session(ref, project, user, "aal1", { method: "phone", password });
   }
 
   /** Trade a one-time link token for a session. The token works once, until it expires. */

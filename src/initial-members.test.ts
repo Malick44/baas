@@ -33,7 +33,7 @@ describe("one-time initial dashboard users", { skip: !ADMIN && "set BAAS_TEST_PG
       { email: cfg.admin.email, role: "admin", must_change_password: true },
       { email: cfg.owner.email, role: "owner", must_change_password: true },
     ]);
-    assert.ok(members.every((m) => m.password_hash.startsWith("scrypt$") && !Object.values(cfg).some((v) => "password" in v && v.password === m.password_hash)));
+    assert.ok(members.every((m) => m.password_hash.startsWith("$argon2id$") && !Object.values(cfg).some((v) => "password" in v && v.password === m.password_hash)));
   });
 
   it("requires both accounts to replace their password before normal API access, including direct routes", async () => {
