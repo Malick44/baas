@@ -11,6 +11,7 @@ export type StorageOptions = {
   /** Where bytes live: a BlobStore (disk or S3), or just a directory for plain files. */
   blobs?: BlobStore;
   root?: string;
+  cleanup?: pg.Pool;
   limits?: (project: Resolved) => StorageLimits;
 };
 
@@ -18,6 +19,12 @@ const DEFAULT_LIMITS: StorageLimits = { fileSize: 50 * 1024 * 1024, totalBytes: 
 const BUCKET_ID = /^[A-Za-z0-9._-]{1,63}$/;
 const RESERVED_BUCKETS = new Set(["public", "sign", "list", "move", "copy", "authenticated", "bucket"]);
 const UUID = /^[0-9a-f-]{36}$/;
+
+export function signedObjectId(claims: Record<string, unknown> | null, bucket: string, name: string) {
+  if (!claims || claims.role !== "storage_signed" || claims.url !== `${bucket}/${name}` ||
+      typeof claims.object_id !== "string" || !UUID.test(claims.object_id)) throw new HttpError(400, "Invalid or expired token");
+  return claims.object_id;
+}
 
 export function validObjectName(name: string): boolean {
   return (
@@ -92,23 +99,79 @@ export class StorageService implements Mountable {
   /** Remove every stored file of a project (used when a project is purged). */
   async purgeProject(ref: string): Promise<void> {
     await this.blobs.deletePrefix(ref);
+    await this.opts.cleanup?.query("DELETE FROM storage_cleanup WHERE ref = $1", [ref]);
+  }
+
+  private async track(ref: string, ids: string[]) {
+    if (ids.length) await this.opts.cleanup?.query(
+      "INSERT INTO storage_cleanup(ref,object_id) SELECT $1, unnest($2::uuid[]) ON CONFLICT DO NOTHING", [ref, ids]);
+  }
+
+  private async forget(ref: string, ids: string[]) {
+    await this.opts.cleanup?.query("DELETE FROM storage_cleanup WHERE ref = $1 AND object_id = ANY($2::uuid[])", [ref, ids]);
+  }
+
+  private async retire(ref: string, ids: string[]) {
+    for (const id of ids) {
+      try {
+        await this.blobs.delete(this.key(ref, id));
+        await this.forget(ref, [id]);
+      } catch (err) {
+        if (!this.opts.cleanup) throw err;
+      }
+    }
+  }
+
+  async reconcile() {
+    const pool = this.opts.cleanup;
+    if (!pool) return 0;
+    const due = await pool.query<{ ref: string; object_id: string }>(
+      `UPDATE storage_cleanup SET retry_at = now() + interval '10 minutes'
+       WHERE (ref, object_id) IN (SELECT ref, object_id FROM storage_cleanup WHERE retry_at <= now()
+       ORDER BY retry_at LIMIT 100 FOR UPDATE SKIP LOCKED) RETURNING ref, object_id`);
+    for (const { ref, object_id } of due.rows) {
+      await this.svc(ref, async (c) => {
+        await this.lock(c);
+        const live = await c.query("SELECT 1 FROM storage.objects WHERE id = $1", [object_id]);
+        if (live.rowCount) await this.forget(ref, [object_id]);
+        else await this.retire(ref, [object_id]);
+      }).catch(() => {}); // offline projects retain the candidate for a later pass
+    }
+    return due.rows.length;
+  }
+
+  private async lock(c: pg.PoolClient) {
+    // Advisory locks are scoped to this project's database. Release on commit or rollback.
+    await c.query("SELECT pg_catalog.pg_advisory_xact_lock(727003)");
+  }
+
+  private async checkQuota(c: pg.PoolClient, limits: StorageLimits, bucketId: string, size: number, mime: string) {
+    // Count the entire project after the caller's RLS-checked mutation, including the new size.
+    await c.query("SET LOCAL ROLE service_role");
+    const bucket = (await c.query<Bucket>("SELECT * FROM storage.buckets WHERE id=$1 FOR SHARE", [bucketId])).rows[0];
+    if (!bucket) throw new HttpError(404, "Bucket not found");
+    if (!Number.isSafeInteger(size) || size < 0) throw new HttpError(409, "Invalid object size");
+    if (size > Math.min(bucket.file_size_limit ?? Infinity, limits.fileSize))
+      throw new HttpError(413, "The object exceeded the maximum allowed size");
+    if (bucket.allowed_mime_types?.length && !bucket.allowed_mime_types.some(m => m.endsWith("/*") ? mime.startsWith(m.slice(0,-1)) : m === mime))
+      throw new HttpError(415, "Unsupported media type");
+    const total = await c.query("SELECT coalesce(sum(size), 0)::bigint AS n FROM storage.objects");
+    if (Number(total.rows[0].n) > limits.totalBytes) throw new HttpError(413, "Storage quota exceeded");
   }
 
   async upload(ctx: ProjectCtx, bucketId: string, name: string, data: Buffer, mime: string, upsert: boolean) {
     if (!validObjectName(name)) throw new HttpError(400, "Invalid object name");
-    const bucket = await this.bucket(ctx.ref, bucketId);
+    if (!BUCKET_ID.test(bucketId)) throw new HttpError(404, "Bucket not found");
     const lim = this.limits(ctx.project);
-    const max = Math.min(bucket.file_size_limit ?? Infinity, lim.fileSize);
-    if (data.length > max) throw new HttpError(413, "The object exceeded the maximum allowed size");
-    if (bucket.allowed_mime_types?.length && !bucket.allowed_mime_types.some((m) => (m.endsWith("/*") ? mime.startsWith(m.slice(0, -1)) : m === mime)))
-      throw new HttpError(415, `mime type ${mime} is not supported`);
-    if ((await this.totalBytes(ctx.ref)) + data.length > lim.totalBytes) throw new HttpError(413, "Storage quota exceeded");
-
+    if (data.length > lim.fileSize) throw new HttpError(413, "The object exceeded the maximum allowed size");
     const owner = ctx.who.role === "authenticated" ? (ctx.who.claims.sub as string) : null;
-    return await this.as(ctx, async (c) => {
+    const result = await this.as(ctx, async (c) => {
+      await this.lock(c);
+      const prior = upsert ? (await c.query<{ id: string }>(
+        "SELECT id FROM storage.objects WHERE bucket_id = $1 AND name = $2 FOR UPDATE", [bucketId, name])).rows[0]?.id : undefined;
       const sql = upsert
         ? `INSERT INTO storage.objects (bucket_id, name, owner, size, mimetype, metadata) VALUES ($1,$2,$3,$4,$5,$6)
-           ON CONFLICT (bucket_id, name) DO UPDATE SET size = EXCLUDED.size, mimetype = EXCLUDED.mimetype, metadata = EXCLUDED.metadata, updated_at = now()
+           ON CONFLICT (bucket_id, name) DO UPDATE SET id = EXCLUDED.id, size = EXCLUDED.size, mimetype = EXCLUDED.mimetype, metadata = EXCLUDED.metadata, updated_at = now()
            RETURNING id`
         : `INSERT INTO storage.objects (bucket_id, name, owner, size, mimetype, metadata) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`;
       let id: string;
@@ -119,10 +182,15 @@ export class StorageService implements Mountable {
         if ((err as { code?: string }).code === "42501") throw new HttpError(ctx.who.role === "anon" ? 401 : 403, "new row violates row-level security policy");
         throw err;
       }
-      // Just before COMMIT: a failed commit leaves an orphan blob, never a row without bytes.
+      await this.checkQuota(c, lim, bucketId, data.length, mime);
+      if (id === prior) throw new HttpError(409, "Object version did not change");
+      await this.track(ctx.ref, prior ? [prior, id] : [id]);
       await this.blobs.put(this.key(ctx.ref, id), data, mime);
-      return { Id: id, Key: `${bucketId}/${name}` };
+      return { id, prior };
     });
+    // Leave the new ID for the live-row check. A later writer may already be retiring it.
+    if (result.prior) await this.retire(ctx.ref, [result.prior]);
+    return { Id: result.id, Key: `${bucketId}/${name}` };
   }
 
   private async findObject(ctx: ProjectCtx, bucketId: string, name: string) {
@@ -136,7 +204,7 @@ export class StorageService implements Mountable {
     return reply
       .header("content-type", obj.mimetype ?? "application/octet-stream")
       .header("content-length", obj.size)
-      .header("cache-control", "max-age=3600")
+      .header("cache-control", "private, no-store")
       .header("x-content-type-options", "nosniff")
       .header("content-security-policy", "default-src 'none'; sandbox")
       .send(blob.stream);
@@ -150,9 +218,14 @@ export class StorageService implements Mountable {
 
   async remove(ctx: ProjectCtx, bucketId: string, names: string[]) {
     if (names.length > 1000) throw new HttpError(400, "too many prefixes");
-    const rows = await this.as(ctx, async (c) => (await c.query<{ id: string; name: string; bucket_id: string; size: string }>(
-      `DELETE FROM storage.objects WHERE bucket_id = $1 AND name = ANY($2) RETURNING id, name, bucket_id, size`, [bucketId, names])).rows);
-    await Promise.all(rows.map((r) => this.blobs.delete(this.key(ctx.ref, r.id))));
+    const rows = await this.as(ctx, async (c) => {
+      await this.lock(c);
+      const removed = (await c.query<{ id: string; name: string; bucket_id: string; size: string }>(
+        `DELETE FROM storage.objects WHERE bucket_id = $1 AND name = ANY($2) RETURNING id, name, bucket_id, size`, [bucketId, names])).rows;
+      await this.track(ctx.ref, removed.map((r) => r.id));
+      return removed;
+    });
+    await this.retire(ctx.ref, rows.map((r) => r.id));
     return rows.map((r) => ({ name: r.name, bucket_id: r.bucket_id, id: r.id, metadata: { size: Number(r.size) } }));
   }
 
@@ -220,8 +293,13 @@ export class StorageService implements Mountable {
       return reply.send({ message: "Successfully updated" });
     }));
     const emptyBucket = async (ref: string, id: string) => {
-      const rows = await this.svc(ref, async (c) => (await c.query<{ id: string }>(`DELETE FROM storage.objects WHERE bucket_id = $1 RETURNING id`, [id])).rows);
-      await Promise.all(rows.map((r) => this.blobs.delete(this.key(ref, r.id))));
+      const ids = await this.svc(ref, async (c) => {
+        await this.lock(c);
+        const removed = (await c.query<{ id: string }>(`DELETE FROM storage.objects WHERE bucket_id = $1 RETURNING id`, [id])).rows.map((r) => r.id);
+        await this.track(ref, removed);
+        return removed;
+      });
+      await this.retire(ref, ids);
     };
     app.post(`${B}/bucket/:bucket/empty`, (req, reply) => withCtx(req, reply, async (ctx) => {
       svcOnly(ctx);
@@ -233,9 +311,12 @@ export class StorageService implements Mountable {
       svcOnly(ctx);
       const id = bucketOf(req);
       await this.bucket(ctx.ref, id);
-      const n = await this.svc(ctx.ref, async (c) => Number((await c.query(`SELECT count(*)::int AS n FROM storage.objects WHERE bucket_id = $1`, [id])).rows[0].n));
-      if (n > 0) throw new HttpError(409, "Bucket not empty");
-      await this.svc(ctx.ref, (c) => c.query(`DELETE FROM storage.buckets WHERE id = $1`, [id]));
+      await this.svc(ctx.ref, async c => {
+        await this.lock(c);
+        if ((await c.query("SELECT 1 FROM storage.objects WHERE bucket_id=$1 LIMIT 1", [id])).rowCount)
+          throw new HttpError(409, "Bucket not empty");
+        await c.query("DELETE FROM storage.buckets WHERE id=$1", [id]);
+      });
       return reply.send({ message: "Successfully deleted" });
     }));
 
@@ -255,10 +336,10 @@ export class StorageService implements Mountable {
     });
     // Registered before the wildcard object routes so "public", "sign", "list" etc. are not read as bucket names.
     app.get(`${B}/object/public/:bucket/*`, (req, reply) => withCtx(req, reply, async (ctx) => {
-      const b = await this.bucket(ctx.ref, bucketOf(req));
-      if (!b.public) throw new HttpError(404, "Object not found");
       const name = nameOf(req);
-      const obj = await this.svc(ctx.ref, async (c) => (await c.query(`SELECT id, size, mimetype FROM storage.objects WHERE bucket_id = $1 AND name = $2`, [b.id, name])).rows[0]);
+      const obj = await this.svc(ctx.ref, async (c) => (await c.query(`SELECT o.id, o.size, o.mimetype
+        FROM storage.objects o JOIN storage.buckets b ON b.id=o.bucket_id
+        WHERE b.public AND b.id=$1 AND o.name=$2`, [bucketOf(req), name])).rows[0]);
       if (!obj) throw new HttpError(404, "Object not found");
       return this.send(reply, ctx.ref, obj);
     }, { anonymous: true }));
@@ -267,8 +348,9 @@ export class StorageService implements Mountable {
       const claims = verifyJwt(token, ctx.project.secrets.jwtSecret);
       const bucket = bucketOf(req);
       const name = nameOf(req);
-      if (!claims || claims.role !== "storage_signed" || claims.url !== `${bucket}/${name}`) throw new HttpError(400, "Invalid or expired token");
-      const obj = await this.svc(ctx.ref, async (c) => (await c.query(`SELECT id, size, mimetype FROM storage.objects WHERE bucket_id = $1 AND name = $2`, [bucket, name])).rows[0]);
+      const id = signedObjectId(claims, bucket, name);
+      const obj = await this.svc(ctx.ref, async (c) => (await c.query(`SELECT id, size, mimetype FROM storage.objects
+        WHERE bucket_id=$1 AND name=$2 AND id=$3`, [bucket, name, id])).rows[0]);
       if (!obj) throw new HttpError(404, "Object not found");
       return this.send(reply, ctx.ref, obj);
     }, { anonymous: true }));
@@ -277,10 +359,11 @@ export class StorageService implements Mountable {
       const name = nameOf(req);
       const expiresIn = Number(jsonBody(req).expiresIn ?? 3600);
       if (!Number.isInteger(expiresIn) || expiresIn < 1 || expiresIn > 7 * 86400) throw new HttpError(400, "invalid expiresIn");
-      if (!(await this.findObject(ctx, bucket, name))) throw new HttpError(404, "Object not found");
+      const object = await this.findObject(ctx, bucket, name);
+      if (!object) throw new HttpError(404, "Object not found");
       const now = Math.floor(Date.now() / 1000);
       // role "storage_signed" is deliberately not an API role: this token cannot be used as an API key.
-      const token = signJwt({ role: "storage_signed", url: `${bucket}/${name}`, iat: now, exp: now + expiresIn }, ctx.project.secrets.jwtSecret);
+      const token = signJwt({ role: "storage_signed", url: `${bucket}/${name}`, object_id: object.id, iat: now, exp: now + expiresIn }, ctx.project.secrets.jwtSecret);
       return reply.send({ signedURL: `/object/sign/${bucket}/${name.split("/").map(encodeURIComponent).join("/")}?token=${token}` });
     }));
     app.post(`${B}/object/list/:bucket`, (req, reply) => withCtx(req, reply, async (ctx) => {
@@ -297,9 +380,10 @@ export class StorageService implements Mountable {
         const to = String(b.destinationKey ?? "");
         if (!validObjectName(from) || !validObjectName(to)) throw new HttpError(400, "Invalid object name");
         await this.bucket(ctx.ref, bucket);
-        const src = await this.findObject(ctx, bucket, from);
-        if (!src) throw new HttpError(404, "Object not found");
         const out = await this.as(ctx, async (c) => {
+          await this.lock(c);
+          const src = (await c.query<{ id: string }>("SELECT id FROM storage.objects WHERE bucket_id = $1 AND name = $2", [bucket, from])).rows[0];
+          if (!src) throw new HttpError(404, "Object not found");
           try {
             if (kind === "move") {
               const r = await c.query(`UPDATE storage.objects SET name = $3, updated_at = now() WHERE bucket_id = $1 AND name = $2 RETURNING id`, [bucket, from, to]);
@@ -307,9 +391,13 @@ export class StorageService implements Mountable {
             }
             const r = await c.query(
               `INSERT INTO storage.objects (bucket_id, name, owner, size, mimetype, metadata)
-               SELECT bucket_id, $3, owner, size, mimetype, metadata FROM storage.objects WHERE bucket_id = $1 AND name = $2 RETURNING id`, [bucket, from, to]);
+               SELECT bucket_id, $3, owner, size, mimetype, metadata FROM storage.objects WHERE bucket_id = $1 AND name = $2 RETURNING id, size, mimetype`, [bucket, from, to]);
             const id = r.rows[0]?.id as string | undefined;
-            if (id) await this.blobs.copy(this.key(ctx.ref, src.id), this.key(ctx.ref, id));
+            if (id) {
+              await this.checkQuota(c, this.limits(ctx.project), bucket, Number(r.rows[0].size), r.rows[0].mimetype ?? "");
+              await this.track(ctx.ref, [id]);
+              await this.blobs.copy(this.key(ctx.ref, src.id), this.key(ctx.ref, id));
+            }
             return id;
           } catch (err) {
             if ((err as { code?: string }).code === "23505") throw new HttpError(409, "The resource already exists");

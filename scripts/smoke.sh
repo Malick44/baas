@@ -88,7 +88,7 @@ expect "bad bootstrap token is refused" 401 "$(curl -s -o /dev/null -w '%{http_c
 step "project"
 REF=$(api -fXPOST "http://127.0.0.1:$API_PORT/v1/projects" -d '{"name":"smoke"}' | jq -r .ref)
 [[ "$REF" =~ ^[a-z0-9]{20}$ ]] || fail "bad project ref: $REF"; echo "ok  project $REF"
-KEYS=$(api -fS "http://127.0.0.1:$API_PORT/v1/projects/$REF/api-keys")
+KEYS=$(api -fS -XPOST "http://127.0.0.1:$API_PORT/v1/projects/$REF/api-keys/service" -d '{}')
 ANON=$(jq -r .anon <<<"$KEYS"); SERVICE=$(jq -r .service_role <<<"$KEYS")
 gw() { local method=$1 path=$2; shift 2; curl -sS -X "$method" -H "host: $REF.localhost:$GW_PORT" "http://127.0.0.1:$GW_PORT$path" "$@"; }
 sql() { api -fS -XPOST "http://127.0.0.1:$API_PORT/v1/projects/$REF/sql" -d "$(jq -nc --arg q "$1" '{query:$q}')"; }
@@ -142,7 +142,7 @@ if [ "${SMOKE_PITR:-}" = 1 ] || [ "${SMOKE_PITR:-}" = shared ]; then
   step "point-in-time recovery"
   api -fS -XPATCH "http://127.0.0.1:$API_PORT/v1/projects/$REF" -d '{"plan":"pro"}' >/dev/null
   expect "WAL archiving is on" true "$(api -fS "http://127.0.0.1:$API_PORT/v1/projects/$REF/pitr" | jq .enabled)"
-  BASE=$(api -fS -XPOST "http://127.0.0.1:$API_PORT/v1/projects/$REF/pitr/base-backup" -d '{}')
+  BASE=$(curl -fsS -XPOST -H "x-bootstrap-token: $BOOT" "http://127.0.0.1:$API_PORT/v1/admin/clusters/main/pitr/base-backup")
   expect "a base backup completes" complete "$(jq -r .status <<<"$BASE")"
   sql "create table public.ledger (n int); insert into public.ledger values (1), (2)" >/dev/null
   sleep 2

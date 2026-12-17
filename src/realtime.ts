@@ -1,8 +1,9 @@
 import type { IncomingMessage } from "node:http";
-import type { Duplex } from "node:stream";
+import { PassThrough, type Duplex } from "node:stream";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import pg from "pg";
 import { WebSocket, WebSocketServer } from "ws";
+import { activeSessions, sessionActive } from "./authsvc.js";
 import { HttpError } from "./control.js";
 import { type Helpers, type Mountable, type ProjectCtx } from "./gateway.js";
 import { verifyJwt } from "./keys.js";
@@ -26,7 +27,9 @@ import { condition, ident } from "./rest.js";
 
 type Sub = { id: string; table: string; events: Set<string>; filter?: { col: string; spec: string } };
 type Conn = {
-  ws: WebSocket; ref: string; role: ApiRole; claims: Record<string, unknown>; subs: Map<string, Sub>; alive: boolean;
+  ws: Pick<WebSocket, "readyState" | "close" | "terminate" | "send" | "ping">;
+  ref: string; role: ApiRole; claims: Record<string, unknown>; subs: Map<string, Sub>; alive: boolean;
+  inspectAllowed?: () => Promise<boolean>;
 };
 type Change = { id: string; schema_name: string; table_name: string; op: "INSERT" | "UPDATE" | "DELETE"; pk: Record<string, unknown> | null };
 
@@ -86,9 +89,14 @@ export class RealtimeHub implements Mountable {
   private async sweep() {
     for (const feed of this.feeds.values()) {
       const ok = await this.pm.active(feed.ref).then(() => true, () => false);
-      for (const c of [...feed.conns]) {
+      const users = new Set([...feed.conns].filter((c) => c.role === "authenticated").map((c) => c.claims));
+      const valid = ok && users.size ? await this.pm.withRole(feed.ref,
+        { role: "service_role", claims: { role: "service_role" }, readOnly: true }, (c) => activeSessions(c, [...users])).catch(() => null) : null;
+      for (const c of feed.conns) {
         if (!ok) c.ws.close(4002, "project unavailable");
+        else if (c.inspectAllowed && !await c.inspectAllowed().catch(() => false)) c.ws.terminate();
         else if (typeof c.claims.exp === "number" && c.claims.exp < Date.now() / 1000) c.ws.close(4001, "token expired");
+        else if (c.role === "authenticated" && users.has(c.claims) && !valid?.(c.claims)) c.ws.close(4001, "session ended");
         else if (!c.alive) c.ws.terminate();
         else {
           c.alive = false;
@@ -100,6 +108,38 @@ export class RealtimeHub implements Mountable {
 
   private send(c: Conn, msg: object) {
     if (c.ws.readyState === WebSocket.OPEN) c.ws.send(JSON.stringify(msg));
+  }
+
+  /** One read-only management subscription. No JWT, client frames or role switching. */
+  inspect(ref: string, table: string, allowed: () => Promise<boolean>) {
+    ident(table, "table");
+    const feed = this.feeds.get(ref) ?? this.newFeed(ref);
+    if (feed.conns.size >= (this.opts.maxConnsPerProject ?? 200)) throw new HttpError(429, "too many subscriptions");
+    const stream = new PassThrough({ highWaterMark: 1024 * 1024 });
+    const stop = () => { stream.destroy(); };
+    const write = (line: string) => {
+      if (!stream.destroyed && !stream.write(line + "\n")) stop();
+    };
+    const conn: Conn = {
+      ref, role: "service_role", claims: { role: "service_role" }, subs: new Map(), alive: true,
+      inspectAllowed: allowed,
+      ws: {
+        get readyState() { return stream.destroyed ? WebSocket.CLOSED : WebSocket.OPEN; },
+        close: stop, terminate: stop, send: data => write(String(data)),
+        ping: () => { conn.alive = true; write(""); },
+      },
+    };
+    const timeout = setTimeout(stop, 30 * 60_000);
+    timeout.unref();
+    if (feed.idleTimer) clearTimeout(feed.idleTimer);
+    feed.conns.add(conn);
+    stream.once("close", () => {
+      clearTimeout(timeout);
+      feed.conns.delete(conn);
+      if (!feed.stopped && !feed.conns.size) this.stopFeed(feed);
+    });
+    void this.subscribe(conn, feed, { ref: "inspector", table, event: "*" }).catch(stop);
+    return stream;
   }
 
   private onConnection(ws: WebSocket, ctx: ProjectCtx) {
@@ -142,7 +182,7 @@ export class RealtimeHub implements Mountable {
       case "access_token": {
         const project = await this.pm.active(conn.ref).catch(() => null);
         const claims = project && typeof msg.token === "string" ? verifyJwt(msg.token, project.secrets.jwtSecret) : null;
-        if (!claims || !API_ROLES.has(claims.role) || (claims.role === "authenticated" && typeof claims.sub !== "string"))
+        if (!claims || !API_ROLES.has(claims.role) || (claims.role === "authenticated" && !(await sessionActive(this.pm, conn.ref, claims))))
           return this.send(conn, { type: "error", message: "invalid access token" });
         conn.claims = claims;
         conn.role = claims.role as ApiRole;
@@ -282,20 +322,35 @@ export class RealtimeHub implements Mountable {
 
   private async dispatch(feed: Feed, changeId: string) {
     if (!/^\d+$/.test(changeId)) return;
-    const change = await this.pm
-      .withRole(feed.ref, { role: "service_role", claims: { role: "service_role" } }, async (c) =>
-        (await c.query<Change>(`SELECT id::text, schema_name, table_name, op, pk FROM realtime.changes WHERE id = $1`, [changeId])).rows[0],
-      )
+    const batch = await this.pm
+      .withRole(feed.ref, { role: "service_role", claims: { role: "service_role" }, readOnly: true }, async (c) => {
+        const change = (await c.query<Change>(`SELECT id::text, schema_name, table_name, op, pk FROM realtime.changes WHERE id = $1`, [changeId])).rows[0];
+        if (!change?.pk) return;
+        // Check the whole feed together so revocations take effect before the next heartbeat.
+        const valid = await activeSessions(c, [...feed.conns].map((conn) => conn.claims));
+        return { change, valid };
+      })
       .catch(() => undefined);
-    if (!change?.pk) return;
+    if (!batch) return;
+    const { change, valid } = batch;
     await Promise.all(
-      [...feed.conns].flatMap((conn) =>
-        [...conn.subs.values()].filter((s) => s.table === change.table_name && s.events.has(change.op)).map((s) => this.deliver(conn, s, change).catch(() => {})),
-      ),
+      [...feed.conns].flatMap((conn) => {
+        if (conn.role === "authenticated" && !valid(conn.claims)) return [];
+        if (typeof conn.claims.exp === "number" && conn.claims.exp <= Date.now() / 1000) return [];
+        return [...conn.subs.values()].filter((s) => s.table === change.table_name && s.events.has(change.op)).map((s) => this.deliver(conn, s, change).catch(() => {}));
+      }),
     );
   }
 
   private async deliver(conn: Conn, sub: Sub, ch: Change) {
+    const claims = conn.claims;
+    const send = async (message: object) => {
+      if (conn.inspectAllowed && !await conn.inspectAllowed().catch(() => false)) {
+        conn.ws.terminate();
+        return;
+      }
+      if (claims === conn.claims && conn.subs.get(sub.id) === sub) this.send(conn, message);
+    };
     const pk = ch.pk!;
     const cols = Object.keys(pk);
     if (ch.op === "DELETE") {
@@ -306,9 +361,9 @@ export class RealtimeHub implements Mountable {
             `SELECT NOT c.relrowsecurity AND has_table_privilege(current_user, c.oid, 'SELECT') AS ok FROM pg_class c
              JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relname = $1`, [sub.table])).rows[0]?.ok === true,
         );
-        if (!open) return;
+        if (!open || claims !== conn.claims) return;
       }
-      return this.send(conn, { type: "change", ref: sub.id, schema: "public", table: sub.table, event: "DELETE", old: pk });
+      return send({ type: "change", ref: sub.id, schema: "public", table: sub.table, event: "DELETE", old: pk });
     }
     const qt = `"public".${ident(sub.table)}`;
     const params: unknown[] = [];
@@ -320,8 +375,8 @@ export class RealtimeHub implements Mountable {
     const row = await this.pm.withRole(conn.ref, { role: conn.role, claims: conn.claims, readOnly: true }, async (c) =>
       (await c.query<{ r: unknown }>(`SELECT to_jsonb(_r) AS r FROM (SELECT * FROM ${qt} WHERE ${conds.join(" AND ")}) _r`, params)).rows[0]?.r,
     );
-    if (row === undefined) return; // not visible to this subscriber (RLS or filter)
-    this.send(conn, { type: "change", ref: sub.id, schema: "public", table: sub.table, event: ch.op, new: row, old: ch.op === "UPDATE" ? pk : undefined });
+    if (row === undefined || claims !== conn.claims) return; // invisible row, or identity changed mid-read
+    return send({ type: "change", ref: sub.id, schema: "public", table: sub.table, event: ch.op, new: row, old: ch.op === "UPDATE" ? pk : undefined });
   }
 
   async close() {

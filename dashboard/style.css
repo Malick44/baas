@@ -79,6 +79,14 @@ main.plain { max-width: 1240px; margin: 0 auto; padding: 24px; }
 .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
 .row.between { justify-content: space-between; }
 .stack > * + * { margin-top: 14px; }
+.mfa-grid { display: grid; grid-template-columns: 222px minmax(0, 1fr); align-items: center; gap: 20px; }
+#mfa-qr { display: block; width: min(222px, 100%); height: auto; image-rendering: pixelated; margin: auto; }
+#mfa-manual summary { cursor: pointer; color: var(--muted); }
+#mfa-secret { margin-top: 10px; }
+@media (max-width: 580px) {
+  .mfa-grid { grid-template-columns: minmax(0, 1fr); text-align: center; gap: 10px; }
+  #mfa-open { width: 100%; }
+}
 .grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); }
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
 a.card { display: block; color: inherit; text-decoration: none; } a.card:hover { border-color: var(--brand); }

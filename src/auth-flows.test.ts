@@ -89,7 +89,7 @@ describe("email flows and sign-in with providers", { skip: !ADMIN && "set BAAS_T
   });
 
   describe("email delivery switched off", () => {
-    it("keeps the old behaviour: sign-ups are confirmed at once, email flows say they are unavailable, and confirmation cannot be required", async () => {
+    it("auto-confirms by default but preserves an existing confirmation requirement without SMTP", async () => {
       const o = await strict.org();
       const sp = await strict.project(o, "plain");
       const g = (m: string, u: string, body?: unknown) => strict.gw(sp.ref, m, u, { key: sp.anon, body });
@@ -103,6 +103,21 @@ describe("email flows and sign-in with providers", { skip: !ADMIN && "set BAAS_T
       assert.match(r.json.error, /not configured/);
       const cfg = await strict.api("GET", `/v1/projects/${sp.ref}/auth-config`, { token: o });
       assert.equal(cfg.json.email_delivery, false);
+
+      // Simulate a project configured earlier on a node with mail delivery enabled.
+      const control = strict.platform.control;
+      await control.updateSettings((await control.authenticate(o))!, sp.ref, { email_confirm: true });
+      strict.platform.dir.forget(sp.ref);
+      assert.equal((await g("GET", "/auth/v1/settings")).json.mailer_autoconfirm, false);
+      const pending = { email: "pending@example.com", password: "fixture-password" };
+      assert.equal((await g("POST", "/auth/v1/signup", pending)).status, 501);
+      const token = s.json.access_token;
+      const change = await strict.gw(sp.ref, "PUT", "/auth/v1/user", { token, body: { email: pending.email } });
+      assert.equal(change.status, 501);
+      assert.equal((await strict.gw(sp.ref, "GET", "/auth/v1/user", { token })).json.email, "a@example.com");
+      await control.updateSettings((await control.authenticate(o))!, sp.ref, { email_confirm: false });
+      strict.platform.dir.forget(sp.ref);
+      assert.ok((await g("POST", "/auth/v1/signup", pending)).json.access_token, "the rejected signup left no user behind");
     });
   });
 
@@ -227,6 +242,8 @@ describe("email flows and sign-in with providers", { skip: !ADMIN && "set BAAS_T
       assert.deepEqual(r.json.app_metadata, before.app_metadata, "app_metadata is for administrators");
       assert.equal(r.json.banned_until, null);
       assert.equal(r.json.user_metadata.nick, "ok");
+      assert.equal((await put({ email: before.email })).status, 200);
+      assert.equal((await gw("GET", "/auth/v1/user", { key })).status, 200, "unchanged email preserves the session");
 
       await settings(p.ref, { email_confirm: true });
       await wait(350);
@@ -234,6 +251,7 @@ describe("email flows and sign-in with providers", { skip: !ADMIN && "set BAAS_T
       const c = await put({ email: "moved@example.com" });
       assert.equal(c.status, 200, c.text);
       assert.equal(c.json.email_confirmed_at, null);
+      assert.equal((await gw("GET", "/auth/v1/user", { key })).status, 401, "the old address no longer identifies a session");
       assert.equal(mail.outbox.length, n + 1);
       assert.equal(mail.last()!.to, "moved@example.com");
       assert.equal((await login("moved@example.com")).json.error_code, "email_not_confirmed");
@@ -259,7 +277,8 @@ describe("email flows and sign-in with providers", { skip: !ADMIN && "set BAAS_T
   describe("password recovery and magic links", () => {
     it("resets a password through an emailed link", async () => {
       await settings(p.ref, { email_confirm: false });
-      await signup("reset@example.com", "old-password-1");
+      const prior = (await signup("reset@example.com", "old-password-1")).json;
+      assert.ok(prior.access_token && prior.refresh_token);
       await wait(350);
       assert.equal((await gw("POST", "/auth/v1/recover", { body: { email: "reset@example.com" } })).status, 200);
       const m = mail.last("reset@example.com")!;
@@ -272,6 +291,9 @@ describe("email flows and sign-in with providers", { skip: !ADMIN && "set BAAS_T
       assert.equal(f.get("type"), "recovery");
       const set = await gw("PUT", "/auth/v1/user", { key: f.get("access_token")!, body: { password: "new-password-1" } });
       assert.equal(set.status, 200, set.text);
+      assert.equal((await gw("GET", "/auth/v1/user", { key: prior.access_token })).status, 401);
+      assert.equal((await gw("POST", "/auth/v1/token?grant_type=refresh_token", { body: { refresh_token: prior.refresh_token } })).status, 400);
+      assert.equal((await gw("GET", "/auth/v1/user", { key: f.get("access_token")! })).status, 200);
       assert.equal((await login("reset@example.com", "old-password-1")).status, 400);
       assert.equal((await login("reset@example.com", "new-password-1")).status, 200);
       assert.equal((await gw("GET", `/auth/v1/verify?token=${token}&type=recovery`)).status, 403);

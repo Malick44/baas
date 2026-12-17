@@ -4,6 +4,7 @@ import { after, before, describe, it } from "node:test";
 import pg from "pg";
 import { buildApi } from "./api.js";
 import { ControlPlane } from "./control.js";
+import { migrateFunctionEnv, openEnv } from "./function-env.js";
 import { verifyJwt } from "./keys.js";
 import { migrate } from "./migrate.js";
 import { urlFor, type Project } from "./provision.js";
@@ -17,6 +18,7 @@ describe("control plane", { skip: !ADMIN && "set BAAS_TEST_PG_URL to a superuser
   let admin: pg.Pool;
   let pool: pg.Pool;
   let control: ControlPlane;
+  const vault = new Vault("ab".repeat(32));
   let failNext = false;
   let app: ReturnType<typeof buildApi>;
   const created: string[] = [];
@@ -60,7 +62,7 @@ describe("control plane", { skip: !ADMIN && "set BAAS_TEST_PG_URL to a superuser
       }
       return provisionProject(url, ref);
     };
-    control = new ControlPlane(pool, ADMIN!, new Vault("ab".repeat(32)), flaky);
+    control = new ControlPlane(pool, ADMIN!, vault, flaky);
     app = buildApi(control, BOOT);
   });
 
@@ -105,7 +107,12 @@ describe("control plane", { skip: !ADMIN && "set BAAS_TEST_PG_URL to a superuser
     assert.ok(await dbExists(`proj_${r.json.ref}`));
 
     const secrets = (await control.secretsFor(r.json.ref))!;
-    const keys = (await call("GET", `/v1/projects/${r.json.ref}/api-keys`, { token: owner })).json;
+    const path = `/v1/projects/${r.json.ref}/api-keys`;
+    assert.deepEqual((await call("GET", path, { token: owner })).json, { anon: secrets.anonKey });
+    const keys = (await call("POST", path + "/service", { token: owner })).json;
+    const audit = (await call("GET", "/v1/audit-log", { token: owner })).json;
+    assert.ok(audit.some((e: any) => e.action === "project.service_key.read" && e.target === r.json.ref));
+    assert.ok(!JSON.stringify(audit).includes(secrets.serviceKey));
     assert.equal(keys.anon, secrets.anonKey);
     assert.equal(keys.service_role, secrets.serviceKey);
     assert.equal(verifyJwt(keys.service_role, secrets.jwtSecret)?.role, "service_role");
@@ -132,6 +139,7 @@ describe("control plane", { skip: !ADMIN && "set BAAS_TEST_PG_URL to a superuser
     const proj = (await newProject(a, "private")).json.ref;
     assert.equal((await call("GET", `/v1/projects/${proj}`, { token: b })).status, 404);
     assert.equal((await call("GET", `/v1/projects/${proj}/api-keys`, { token: b })).status, 404);
+    assert.equal((await call("POST", `/v1/projects/${proj}/api-keys/service`, { token: b })).status, 404);
     assert.equal((await call("PATCH", `/v1/projects/${proj}/settings`, { token: b, body: { jwt_expiry: 3600 } })).status, 404);
     assert.equal((await call("POST", `/v1/projects/${proj}/pause`, { token: b })).status, 404);
     assert.equal((await call("DELETE", `/v1/projects/${proj}`, { token: b })).status, 404);
@@ -149,7 +157,10 @@ describe("control plane", { skip: !ADMIN && "set BAAS_TEST_PG_URL to a superuser
     assert.equal((await call("GET", `/v1/projects/${ref}`, { token: dev })).status, 200);
     const devKeys = (await call("GET", `/v1/projects/${ref}/api-keys`, { token: dev })).json;
     assert.ok(devKeys.anon && !("service_role" in devKeys));
-    assert.ok((await call("GET", `/v1/projects/${ref}/api-keys`, { token: admin_ })).json.service_role);
+    const path = `/v1/projects/${ref}/api-keys`;
+    assert.ok(!(await call("GET", path, { token: admin_ })).json.service_role);
+    assert.equal((await call("POST", path + "/service", { token: dev })).status, 403);
+    assert.ok((await call("POST", path + "/service", { token: admin_ })).json.service_role);
 
     assert.equal((await call("POST", `/v1/projects/${ref}/pause`, { token: dev })).status, 403);
     assert.equal((await call("PATCH", `/v1/projects/${ref}/settings`, { token: dev, body: { jwt_expiry: 3600 } })).status, 403);
@@ -244,6 +255,73 @@ describe("control plane", { skip: !ADMIN && "set BAAS_TEST_PG_URL to a superuser
     await call("PATCH", url, { token: owner, body: { site_url: "https://app.example.com" } });
     await call("PATCH", url, { token: owner, body: { jwt_expiry: 3600 } });
     assert.deepEqual((await call("GET", url, { token: owner })).json, { site_url: "https://app.example.com", jwt_expiry: 3600 });
+  });
+
+  it("keeps function values out of settings, auth config and audit responses", async () => {
+    const owner = await newOrg("function-settings");
+    const editor = await tokenFor(owner, "admin");
+    const dev = await tokenFor(owner, "developer");
+    const ref = (await newProject(owner, "settings")).json.ref;
+    const url = `/v1/projects/${ref}/settings`;
+    const values = { GREETING: "example greeting", EMPTY: "" };
+    const saved = await call("PATCH", url, { token: editor, body: { function_env: values } });
+    assert.equal(saved.status, 200);
+    assert.deepEqual(saved.json, { function_env_keys: ["EMPTY", "GREETING"] });
+    const stored = (await pool.query("SELECT settings, function_env_enc FROM project_settings WHERE ref = $1", [ref])).rows[0];
+    assert.deepEqual(stored.settings, {});
+    assert.ok(!JSON.stringify(stored).includes(values.GREETING));
+    assert.deepEqual(openEnv(vault, ref, stored.function_env_enc), values);
+    assert.throws(() => openEnv(vault, ref, { DIFFERENT: stored.function_env_enc.GREETING }));
+    assert.throws(() => openEnv(vault, "another-project", stored.function_env_enc));
+    for (const token of [owner, editor, dev]) {
+      const visible: Record<string, unknown> = token === dev ? {} : saved.json;
+      assert.deepEqual((await call("GET", url, { token })).json, visible);
+      assert.deepEqual((await call("GET", `/v1/projects/${ref}/auth-config`, { token })).json.settings, visible);
+    }
+    const change = { function_env_patch: { GREETING: "updated", EXTRA: "added" } };
+    assert.equal((await call("PATCH", url, { token: dev, body: change })).status, 403);
+    assert.equal((await call("PATCH", url, { token: owner, body: { ...change, function_env: values } })).status, 400);
+    await call("PATCH", url, { token: editor, body: change });
+    await call("PATCH", url, { token: owner, body: { function_env_patch: { EXTRA: null } } });
+    await call("PATCH", url, { token: owner, body: { jwt_expiry: 900 } });
+    const latest = (await pool.query("SELECT function_env_enc FROM project_settings WHERE ref = $1", [ref])).rows[0];
+    assert.deepEqual(openEnv(vault, ref, latest.function_env_enc), { GREETING: "updated", EMPTY: "" });
+    const audit = (await call("GET", "/v1/audit-log", { token: owner })).json;
+    assert.ok(!JSON.stringify(audit).includes(values.GREETING));
+    const cleared = await call("PATCH", url, { token: editor, body: { function_env: {} } });
+    assert.deepEqual(cleared.json, { jwt_expiry: 900 });
+  });
+
+  it("migrates legacy function variables only after checking the project vault key", async () => {
+    const owner = await newOrg("function-migration");
+    const ref = (await newProject(owner, "legacy")).json.ref;
+    const values = { GREETING: "legacy greeting", EMPTY: "" };
+    const c = await pool.connect();
+    try {
+      await c.query("BEGIN");
+      // Shadow just the settings table so the test never alters the real migration or constraints.
+      await c.query("CREATE TEMP TABLE project_settings (LIKE public.project_settings INCLUDING DEFAULTS) ON COMMIT DROP");
+      await c.query("INSERT INTO project_settings (ref, settings) VALUES ($1, $2)", [ref, { jwt_expiry: 900, function_env: values }]);
+      await c.query("ALTER TABLE project_settings ADD CONSTRAINT no_plaintext_function_env CHECK (NOT (settings ? 'function_env')) NOT VALID");
+      await assert.rejects(migrateFunctionEnv(c, new Vault("cd".repeat(32))));
+      await migrateFunctionEnv(c, vault);
+      const stored = (await c.query("SELECT settings, function_env_enc FROM project_settings WHERE ref = $1", [ref])).rows[0];
+      assert.deepEqual(stored.settings, { jwt_expiry: 900 });
+      assert.deepEqual(openEnv(vault, ref, stored.function_env_enc), values);
+    } finally {
+      await c.query("ROLLBACK");
+      c.release();
+    }
+  });
+
+  it("redacts historical free text without removing audit context", async () => {
+    const owner = await newOrg("redacted-history");
+    const p = (await control.authenticate(owner))!;
+    await control.audit(p.tokenId, p.orgId, "project.sql", null, { statement: "legacy text" });
+    await control.audit(p.tokenId, p.orgId, "ai.ask", null, { question: "legacy text", queries: 2 });
+    const log = await control.auditLog(p);
+    assert.deepEqual(log[0].meta, { queries: 2 });
+    assert.deepEqual(log[1].meta, {});
   });
 
   it("records mutations in a per-organisation audit log", async () => {

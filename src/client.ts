@@ -48,7 +48,7 @@ export function createClient(url: string, key: string, opts: ClientOptions = {})
       return null;
     }
   })();
-  let refreshing: Promise<Result<Session>> | null = null;
+  let refreshing: { token: string; request: Promise<Result<Session>> } | null = null;
 
   const err = (status: number, body: any, fallback: string): ApiError => ({
     message: body?.message ?? body?.msg ?? body?.error ?? fallback, code: body?.error_code ?? body?.code, details: body?.details ?? null, hint: body?.hint ?? null, status,
@@ -65,6 +65,7 @@ export function createClient(url: string, key: string, opts: ClientOptions = {})
   }
 
   function setSession(s: Session | null, ev: AuthEvent) {
+    const switchedUser = session && s && session.user?.id !== s.user?.id;
     session = s;
     try {
       if (s) store.setItem(SKEY, JSON.stringify(s));
@@ -72,8 +73,9 @@ export function createClient(url: string, key: string, opts: ClientOptions = {})
     } catch {
       /* storage unavailable */
     }
-    for (const l of listeners) l(ev, s);
+    if (switchedUser) realtime.setToken(null);
     realtime.setToken(s?.access_token ?? null);
+    for (const l of listeners) l(ev, s);
   }
 
   async function token(): Promise<string> {
@@ -93,8 +95,10 @@ export function createClient(url: string, key: string, opts: ClientOptions = {})
 
   async function verifyPasskey(factorId: string, challengeId: string, type: "create" | "request", credential_response: unknown): Promise<Result<Session>> {
     if (!session) return { data: null, error: { message: "Auth session missing" }, status: 401 };
-    const { res, body } = await authCall(`/factors/${encodeURIComponent(factorId)}/verify`, { method: "POST", body: JSON.stringify({ challenge_id: challengeId, webauthn: { type, credential_response } }), headers: { authorization: `Bearer ${await token()}` } });
+    const access = await token();
+    const { res, body } = await authCall(`/factors/${encodeURIComponent(factorId)}/verify`, { method: "POST", body: JSON.stringify({ challenge_id: challengeId, webauthn: { type, credential_response } }), headers: { authorization: `Bearer ${access}` } });
     if (!res.ok) return { data: null, error: err(res.status, body, "the passkey was not accepted"), status: res.status };
+    if (session?.access_token !== access) return { data: null, error: { message: "session changed" }, status: 401 };
     setSession(body as Session, "SIGNED_IN");
     return { data: body as Session, error: null, status: res.status };
   }
@@ -204,16 +208,21 @@ export function createClient(url: string, key: string, opts: ClientOptions = {})
     },
     async refreshSession(): Promise<Result<Session>> {
       if (!session) return { data: null, error: { message: "no session" }, status: 401 };
-      refreshing ??= (async () => {
-        const { res, body } = await authCall("/token?grant_type=refresh_token", { method: "POST", body: JSON.stringify({ refresh_token: session!.refresh_token }) });
+      const previous = session.refresh_token;
+      if (refreshing?.token === previous) return refreshing.request;
+      const request = (async (): Promise<Result<Session>> => {
+        const { res, body } = await authCall("/token?grant_type=refresh_token", { method: "POST", body: JSON.stringify({ refresh_token: previous }) });
+        // A late refresh must never sign a user back in after logout, or replace a new session.
+        if (session?.refresh_token !== previous) return { data: null, error: { message: "session changed" }, status: 401 };
         if (!res.ok) {
           setSession(null, "SIGNED_OUT");
           return { data: null, error: err(res.status, body, "refresh failed"), status: res.status } as Result<Session>;
         }
         setSession(body as Session, "TOKEN_REFRESHED");
         return { data: body as Session, error: null, status: res.status } as Result<Session>;
-      })().finally(() => (refreshing = null));
-      return refreshing;
+      })().finally(() => { if (refreshing?.token === previous) refreshing = null; });
+      refreshing = { token: previous, request };
+      return request;
     },
     async getSession(): Promise<Result<{ session: Session | null }>> {
       if (session && session.expires_at - Date.now() / 1000 < 30) await auth.refreshSession();
@@ -226,9 +235,13 @@ export function createClient(url: string, key: string, opts: ClientOptions = {})
     },
     async updateUser(attrs: { email?: string; password?: string; data?: object }): Promise<Result<{ user: User }>> {
       if (!session) return { data: null, error: { message: "Auth session missing" }, status: 401 };
-      const { res, body } = await authCall("/user", { method: "PUT", body: JSON.stringify(attrs), headers: { authorization: `Bearer ${await token()}` } });
+      const access = await token();
+      const { res, body } = await authCall("/user", { method: "PUT", body: JSON.stringify(attrs), headers: { authorization: `Bearer ${access}` } });
       if (!res.ok) return { data: null, error: err(res.status, body, "update failed"), status: res.status };
-      setSession({ ...session, user: body }, "USER_UPDATED");
+      if (session?.access_token === access) {
+        if (attrs.email !== undefined && session.user.email !== body.email) setSession(null, "SIGNED_OUT");
+        else setSession({ ...session, user: body }, "USER_UPDATED");
+      }
       return { data: { user: body }, error: null, status: res.status };
     },
     /** Authenticator-app sign-in. A password gives an aal1 session; answering a challenge upgrades it to aal2, which policies can require. */
@@ -245,8 +258,10 @@ export function createClient(url: string, key: string, opts: ClientOptions = {})
       },
       async verify(c: { factorId: string; challengeId: string; code: string }): Promise<Result<Session>> {
         if (!session) return { data: null, error: { message: "Auth session missing" }, status: 401 };
-        const { res, body } = await authCall(`/factors/${encodeURIComponent(c.factorId)}/verify`, { method: "POST", body: JSON.stringify({ challenge_id: c.challengeId, code: c.code }), headers: { authorization: `Bearer ${await token()}` } });
+        const access = await token();
+        const { res, body } = await authCall(`/factors/${encodeURIComponent(c.factorId)}/verify`, { method: "POST", body: JSON.stringify({ challenge_id: c.challengeId, code: c.code }), headers: { authorization: `Bearer ${access}` } });
         if (!res.ok) return { data: null, error: err(res.status, body, "verification failed"), status: res.status };
+        if (session?.access_token !== access) return { data: null, error: { message: "session changed" }, status: 401 };
         setSession(body as Session, "SIGNED_IN");
         return { data: body as Session, error: null, status: res.status };
       },
@@ -313,8 +328,16 @@ export function createClient(url: string, key: string, opts: ClientOptions = {})
       },
     },
     async signOut(): Promise<{ error: ApiError | null }> {
-      if (session) await authCall("/logout", { method: "POST", headers: { authorization: `Bearer ${session.access_token}` } }).catch(() => {});
+      const access = session?.access_token;
       setSession(null, "SIGNED_OUT");
+      if (access) {
+        try {
+          const { res, body } = await authCall("/logout", { method: "POST", headers: { authorization: `Bearer ${access}` } });
+          if (!res.ok) return { error: err(res.status, body, "server logout failed") };
+        } catch {
+          return { error: { message: "Signed out locally. Server logout could not be confirmed." } };
+        }
+      }
       return { error: null };
     },
     onAuthStateChange(cb: (e: AuthEvent, s: Session | null) => void) {
@@ -491,11 +514,20 @@ export function createClient(url: string, key: string, opts: ClientOptions = {})
   const realtime = (() => {
     let ws: WebSocket | null = null;
     let open = false;
-    let closedByUs = false;
+    let retry: ReturnType<typeof setTimeout> | undefined;
     let attempt = 0;
     let n = 0;
     const channels = new Set<Channel>();
     const queue: string[] = [];
+
+    const disconnect = () => {
+      clearTimeout(retry);
+      queue.length = 0;
+      open = false;
+      const previous = ws;
+      ws = null;
+      previous?.close();
+    };
 
     const send = (m: object) => {
       const s = JSON.stringify(m);
@@ -503,6 +535,7 @@ export function createClient(url: string, key: string, opts: ClientOptions = {})
       else queue.push(s);
     };
     const connect = () => {
+      if (ws || !channels.size) return;
       const WS = opts.WebSocket ?? (globalThis as any).WebSocket;
       if (!WS) throw new Error("no WebSocket implementation: pass one in options");
       const u = new URL(base);
@@ -512,6 +545,7 @@ export function createClient(url: string, key: string, opts: ClientOptions = {})
       const sock: WebSocket = new WS(u.toString());
       ws = sock;
       sock.onopen = () => {
+        if (sock !== ws) return;
         open = true;
         attempt = 0;
         if (session) sock.send(JSON.stringify({ type: "access_token", token: session.access_token }));
@@ -519,6 +553,7 @@ export function createClient(url: string, key: string, opts: ClientOptions = {})
         for (const m of queue.splice(0)) sock.send(m);
       };
       sock.onmessage = (e: MessageEvent) => {
+        if (sock !== ws) return;
         let m: any;
         try {
           m = JSON.parse(String(e.data));
@@ -528,10 +563,11 @@ export function createClient(url: string, key: string, opts: ClientOptions = {})
         for (const c of channels) c.deliver(m);
       };
       sock.onclose = () => {
+        if (sock !== ws) return;
         open = false;
         ws = null;
         for (const c of channels) c.status("CLOSED");
-        if (!closedByUs && channels.size) setTimeout(connect, Math.min(30_000, 500 * 2 ** attempt++));
+        if (channels.size) retry = setTimeout(connect, Math.min(30_000, 500 * 2 ** attempt++));
       };
       sock.onerror = () => {};
     };
@@ -547,7 +583,6 @@ export function createClient(url: string, key: string, opts: ClientOptions = {})
       subscribe(cb?: (s: string) => void) {
         this.cbStatus = cb;
         channels.add(this);
-        closedByUs = false;
         if (!ws) connect();
         else if (open) this.resubscribe();
         return this;
@@ -568,16 +603,18 @@ export function createClient(url: string, key: string, opts: ClientOptions = {})
       unsubscribe() {
         for (const h of this.handlers) send({ type: "unsubscribe", ref: h.ref });
         channels.delete(this);
-        if (!channels.size) {
-          closedByUs = true;
-          ws?.close();
-        }
+        if (!channels.size) disconnect();
       }
     }
     return {
       channel: (name: string) => new Channel(name),
       setToken: (t: string | null) => {
-        if (t && ws && open) ws.send(JSON.stringify({ type: "access_token", token: t }));
+        if (!t) {
+          const previous = [...channels];
+          channels.clear();
+          disconnect();
+          for (const c of previous) c.status("CLOSED");
+        } else if (ws && open) ws.send(JSON.stringify({ type: "access_token", token: t }));
       },
       removeAll: () => [...channels].forEach((c) => c.unsubscribe()),
     };

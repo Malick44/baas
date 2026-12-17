@@ -109,7 +109,21 @@ export async function resolveTarget(raw: string, allowPrivate: boolean): Promise
   return { url, address: first.address, family: first.family === 6 ? 6 : 4 };
 }
 
-function post(t: Target, body: string, headers: Record<string, string>, timeoutMs: number): Promise<{ status: number; text: string }> {
+const DELIVERY_TIMEOUT = "delivery request timed out";
+const REQUEST_FAILED = "delivery request failed";
+const BATCH_TOO_LARGE = "batch is larger than 4 MB; turn off include_rows or watch narrower tables";
+const FILTER_FAILED = "could not evaluate a pipeline filter";
+const SAFE_FAILURES = new Set([DELIVERY_TIMEOUT, REQUEST_FAILED, BATCH_TOO_LARGE, FILTER_FAILED]);
+// Apply this on reads as well. Legacy errors can contain response bodies, addresses and database details.
+function safeFailure(status: number | null, error: string | null): string | null {
+  if (error === null) return null;
+  if (status !== null) return `destination answered ${status}`;
+  return SAFE_FAILURES.has(error) ? error : "delivery failed";
+}
+
+const pauseReason = (n: number) => `Paused after ${n} failed deliveries in a row.`;
+
+function post(t: Target, body: string, headers: Record<string, string>, timeoutMs: number): Promise<number> {
   return new Promise((resolve, reject) => {
     const lib = t.url.protocol === "https:" ? https : http;
     const host = t.url.hostname.replace(/^\[|\]$/g, "");
@@ -119,13 +133,11 @@ function post(t: Target, body: string, headers: Record<string, string>, timeoutM
       servername: isIP(host) ? undefined : host,
       lookup: ((_h: string, o: { all?: boolean }, cb: (...a: unknown[]) => void) => (o.all ? cb(null, [{ address: t.address, family: t.family }]) : cb(null, t.address, t.family))) as never,
     }, (res) => {
-      const chunks: Buffer[] = [];
-      let n = 0;
-      res.on("data", (d: Buffer) => { n += d.length; if (n <= 2048) chunks.push(d); });
-      res.on("end", () => resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf8") }));
+      res.on("end", () => resolve(res.statusCode ?? 0));
       res.on("error", reject);
+      res.resume();
     });
-    req.on("timeout", () => req.destroy(new Error(`timed out after ${timeoutMs} ms`)));
+    req.on("timeout", () => req.destroy(new Error(DELIVERY_TIMEOUT)));
     req.on("error", reject);
     req.end(body);
   });
@@ -134,10 +146,11 @@ function post(t: Target, body: string, headers: Record<string, string>, timeoutM
 export const sign = (secret: string, t: number, body: string) => `t=${t},v1=${createHmac("sha256", secret).update(`${t}.${body}`).digest("hex")}`;
 
 const view = (r: PipelineRow) => ({
-  id: r.id, name: r.name, tables: r.tables, events: r.events, filters: r.filters ?? {}, url: r.url, include_rows: r.include_rows, enabled: r.enabled, disabled_reason: r.disabled_reason,
+  id: r.id, name: r.name, tables: r.tables, events: r.events, filters: r.filters ?? {}, url: r.url, include_rows: r.include_rows, enabled: r.enabled,
+  disabled_reason: r.disabled_reason ? pauseReason(r.consecutive_failures) : null,
   status: !r.enabled ? "paused" : r.consecutive_failures > 0 ? "failing" : "healthy",
   consecutive_failures: r.consecutive_failures, next_attempt_at: r.next_attempt_at, last_attempt_at: r.last_attempt_at, last_success_at: r.last_success_at,
-  last_status: r.last_status, last_error: r.last_error, delivered: Number(r.delivered), failed: Number(r.failed), created_at: r.created_at,
+  last_status: r.last_status, last_error: safeFailure(r.last_status, r.last_error), delivered: Number(r.delivered), failed: Number(r.failed), created_at: r.created_at,
 });
 
 export class PipelineService {
@@ -342,7 +355,8 @@ export class PipelineService {
   async deliveries(p: Principal, ref: string, id: string) {
     await this.access(p, ref);
     await this.load(ref, id);
-    return (await this.pool.query(`SELECT id, at, kind, ok, status, ms, events, first_change, last_change, error FROM pipeline_deliveries WHERE pipeline_id::text = $1 ORDER BY id DESC LIMIT 50`, [id])).rows;
+    const rows = (await this.pool.query(`SELECT id, at, kind, ok, status, ms, events, first_change, last_change, error FROM pipeline_deliveries WHERE pipeline_id::text = $1 ORDER BY id DESC LIMIT 50`, [id])).rows;
+    return rows.map((r) => ({ ...r, error: safeFailure(r.status, r.error) }));
   }
 
   /** Send a sample event now to check the destination and signature. It does not move the pipeline's cursor. */
@@ -383,13 +397,12 @@ export class PipelineService {
       const target = await resolveTarget(row.url, this.opts.allowPrivateTargets);
       const secret = this.vault.open(row.secret_enc, `pipeline:${row.id}`);
       const t = Math.floor(Date.now() / 1000);
-      const res = await post(target, body, {
+      status = await post(target, body, {
         "content-type": "application/json", "user-agent": "baas-pipelines/1", "x-baas-signature": sign(secret, t, body), "x-baas-delivery": randomUUID(), "x-baas-event": kind === "test" ? "test" : "changes",
       }, this.opts.timeoutMs);
-      status = res.status;
-      if (res.status < 200 || res.status >= 300) error = `destination answered ${res.status}${res.text ? `: ${res.text.replace(/\s+/g, " ").slice(0, 200)}` : ""}`;
+      if (status < 200 || status >= 300) error = `destination answered ${status}`;
     } catch (err) {
-      error = (err as Error).message || "delivery failed";
+      error = err instanceof Error && err.message === DELIVERY_TIMEOUT ? DELIVERY_TIMEOUT : REQUEST_FAILED;
     }
     const ms = Date.now() - started;
     await this.pool.query(
@@ -415,7 +428,7 @@ export class PipelineService {
         return;
       }
       const body = JSON.stringify({ id: randomUUID(), type: "changes", project: row.ref, pipeline: { id: row.id, name: row.name }, sent_at: new Date().toISOString(), events });
-      if (Buffer.byteLength(body) > PAYLOAD_LIMIT) throw new Error("batch is larger than 4 MB; turn off include_rows or watch narrower tables");
+      if (Buffer.byteLength(body) > PAYLOAD_LIMIT) throw new Error(BATCH_TOO_LARGE);
       const res = await this.send(row, body, "delivery", events.length, first, last);
       if (res.ok) {
         await this.advance(row, lastSeen);
@@ -427,7 +440,7 @@ export class PipelineService {
         await this.fail(row, res.status, res.error!);
       }
     } catch (err) {
-      await this.fail(row, null, (err as Error).message || "delivery failed").catch(() => {});
+      await this.fail(row, null, err instanceof Error ? err.message : "delivery failed").catch(() => {});
     } finally {
       this.running.delete(row.id);
     }
@@ -441,7 +454,7 @@ export class PipelineService {
       `UPDATE pipelines SET failed = failed + 1, consecutive_failures = $2, last_attempt_at = now(), last_status = $3, last_error = $4,
          next_attempt_at = now() + ($5::int * interval '1 millisecond'), enabled = enabled AND NOT $6,
          disabled_reason = CASE WHEN $6 THEN $7 ELSE disabled_reason END WHERE id = $1`,
-      [row.id, n, status, error.slice(0, 500), delay, stop, `Paused after ${n} failed deliveries in a row. Last error: ${error.slice(0, 200)}`],
+      [row.id, n, status, safeFailure(status, error), delay, stop, pauseReason(n)],
     );
   }
 
@@ -468,8 +481,8 @@ export class PipelineService {
           const r = await c.query(
             `SELECT to_jsonb(t) AS rec FROM ${tbl} t WHERE ROW(${keys.map((k) => `t.${ident(k)}`).join(", ")}) = (SELECT ${keys.map((k) => `r.${ident(k)}`).join(", ")} FROM jsonb_populate_record(NULL::${tbl}, $1::jsonb) r) AND ${f.sql} LIMIT 1`,
             [JSON.stringify(ch.pk), ...f.params],
-          ).catch((e) => {
-            if (conds?.length) throw e; // a filter that stopped working must show up as a failing pipeline, not as silently dropped rows
+          ).catch(() => {
+            if (conds?.length) throw new Error(FILTER_FAILED);
             return null;
           });
           // A filtered table only sends rows that match right now. A row that is gone or no longer matches is skipped.

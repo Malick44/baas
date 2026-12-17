@@ -200,8 +200,8 @@ describe("dashboard in a real browser", { skip: !ADMIN && "set BAAS_TEST_PG_URL"
     await page.press("#rows td.editing input", "Enter");
     await toast("Saved");
     await page.waitForSelector("#rows td:has-text('edited note')");
-    const svc = (await t.api("GET", `/v1/projects/${ref}/api-keys`, { token: owner })).json.service_role;
-    assert.equal((await (await rest("/rest/v1/notes", {}, svc)).json())[0].body, "edited note");
+    const svc = (await t.api("POST", `/v1/projects/${ref}/api-keys/service`, { token: owner })).json.service_role;
+    assert.equal((await (await rest("/rest/v1/notes", {}, svc)).json() as { body: string }[])[0]?.body, "edited note");
     await shot("05-table-editor");
 
     await page.click("#insert-row");
@@ -224,12 +224,12 @@ describe("dashboard in a real browser", { skip: !ADMIN && "set BAAS_TEST_PG_URL"
     await page.fill("#sql-input", "select * from nope");
     await page.click("#run-sql");
     await page.waitForSelector("#sql-error");
-    assert.match((await page.textContent("#sql-error"))!, /nope/);
+    assert.match((await page.textContent("#sql-error"))!, /Database rejected statement/);
 
     await page.fill("#sql-input", "create policy \"anyone reads\" on public.notes for select to anon using (true);");
     await page.click("#run-sql");
     await page.waitForSelector("#sql-output .notice:has-text('CREATE')");
-    const rows = await (await rest("/rest/v1/notes")).json();
+    const rows = await (await rest("/rest/v1/notes")).json() as { body: string }[];
     assert.deepEqual(rows.map((x: any) => x.body), ["edited note"]);
     await shot("06-sql-editor");
 
@@ -597,7 +597,9 @@ describe("dashboard in a real browser", { skip: !ADMIN && "set BAAS_TEST_PG_URL"
     assert.match(row, /Invoker/);
     await shot("06e-db-functions");
     const call = async (a: number, b: number) => (await (await rest("/rest/v1/rpc/add_numbers", { method: "POST", body: JSON.stringify({ a, b }) })).json());
-    assert.equal(await call(2, 3), 5, "callable through the API");
+    assert.equal((await rest("/rest/v1/rpc/add_numbers", { method: "POST", body: JSON.stringify({ a: 2, b: 3 }) })).status, 404);
+    await t.sql(owner, ref, "grant execute on function public.add_numbers(integer, integer) to anon");
+    assert.equal(await call(2, 3), 5, "callable through the API after an explicit grant");
 
     // The name opens the same form, filled from the catalog. Saving uses create or replace.
     await page.locator("tr[data-row=add_numbers] .linkish").click();
@@ -618,7 +620,7 @@ describe("dashboard in a real browser", { skip: !ADMIN && "set BAAS_TEST_PG_URL"
     await page.fill("#fn-body", "select nope;");
     await page.click("dialog button[type=submit]");
     await page.locator("dialog .notice.bad:not([hidden])").waitFor();
-    assert.match((await page.textContent("dialog .notice.bad"))!, /nope/);
+    assert.match((await page.textContent("dialog .notice.bad"))!, /Database rejected statement/);
     await page.click("dialog button:has-text('Cancel')");
     assert.equal(await call(2, 3), 6);
 
@@ -688,8 +690,8 @@ describe("dashboard in a real browser", { skip: !ADMIN && "set BAAS_TEST_PG_URL"
   });
 
   step("asks the AI assistant in plain language; it answers, and can only propose changes", async () => {
-    const notes = async () => (await (await rest("/rest/v1/notes?select=body&order=id", {}, svc)).json()).map((r: any) => r.body);
-    const svc = (await t.api("GET", `/v1/projects/${ref}/api-keys`, { token: owner })).json.service_role;
+    const notes = async () => (await (await rest("/rest/v1/notes?select=body&order=id", {}, svc)).json() as { body: string }[]).map((r: { body: string }) => r.body);
+    const svc = (await t.api("POST", `/v1/projects/${ref}/api-keys/service`, { token: owner })).json.service_role;
     const ask = async (q: string) => {
       await page.fill("#ai-input", q);
       await page.click("#ai-send");
@@ -896,7 +898,7 @@ describe("dashboard in a real browser", { skip: !ADMIN && "set BAAS_TEST_PG_URL"
     await page.selectOption("#rt-table", "notes");
     await page.click("#rt-start");
     await page.waitForFunction(() => /listening to notes/.test(document.querySelector("#rt-status")?.textContent ?? ""), null, { timeout: 8000 });
-    const svc = (await t.api("GET", `/v1/projects/${ref}/api-keys`, { token: owner })).json.service_role;
+    const svc = (await t.api("POST", `/v1/projects/${ref}/api-keys/service`, { token: owner })).json.service_role;
     await rest("/rest/v1/notes", { method: "POST", body: JSON.stringify({ body: "live from api" }) }, svc);
     await page.waitForSelector("#rt-events .event:has-text('live from api')", { timeout: 8000 });
     assert.match((await page.textContent("#rt-events .event"))!, /INSERT notes/);
@@ -1198,7 +1200,7 @@ describe("dashboard in a real browser", { skip: !ADMIN && "set BAAS_TEST_PG_URL"
     assert.ok(!stored.text.includes("super-secret-value"));
     assert.deepEqual(stored.json.auth_providers.github, { enabled: true, client_id: "gh-client", secret_set: true });
     t.platform.dir.forget(ref);
-    assert.equal((await (await rest("/auth/v1/settings")).json()).external.github, true);
+    assert.equal((await (await rest("/auth/v1/settings")).json() as { external: Record<string, boolean | undefined> }).external.github, true);
     await page.click("tr[data-row=github] [data-action=configure]");
     await page.uncheck("#prov-enabled");
     await page.click("dialog button[type=submit]");
@@ -1280,7 +1282,7 @@ describe("dashboard in a real browser", { skip: !ADMIN && "set BAAS_TEST_PG_URL"
     assert.match((await page.textContent("tr[data-row=acme-sso]"))!, /Acme SSO\s*OIDC\s*Enabled\s*acme-client/);
     assert.ok(!(await t.api("GET", `/v1/projects/${ref}/settings`, { token: owner })).text.includes("oidc-super-secret"));
     t.platform.dir.forget(ref);
-    assert.equal((await (await rest("/auth/v1/settings")).json()).external["acme-sso"], true);
+    assert.equal((await (await rest("/auth/v1/settings")).json() as { external: Record<string, boolean | undefined> }).external["acme-sso"], true);
 
     await page.click("tr[data-row=acme-sso] [data-action=configure]");
     assert.equal(await page.isDisabled("#oidc-id"), true, "the name cannot change once created");
@@ -1294,7 +1296,7 @@ describe("dashboard in a real browser", { skip: !ADMIN && "set BAAS_TEST_PG_URL"
     await page.click("dialog button[type=submit]");
     await page.locator("tr[data-row=acme-sso]").waitFor({ state: "detached" });
     t.platform.dir.forget(ref);
-    assert.equal((await (await rest("/auth/v1/settings")).json()).external["acme-sso"], undefined);
+    assert.equal((await (await rest("/auth/v1/settings")).json() as { external: Record<string, boolean | undefined> }).external["acme-sso"], undefined);
   });
   step("manages confirmation emails, templates and the email actions on users", async () => {
     await tab("auth", "email");
@@ -1320,7 +1322,7 @@ describe("dashboard in a real browser", { skip: !ADMIN && "set BAAS_TEST_PG_URL"
 
     // Sign-ups now need confirming; the dashboard shows who has not.
     const su = await rest("/auth/v1/signup", { method: "POST", body: JSON.stringify({ email: "pending@example.com", password: "secret123" }) });
-    assert.equal((await su.json()).access_token, undefined);
+    assert.equal((await su.json() as { access_token?: string }).access_token, undefined);
     assert.match(mailer.last("pending@example.com")!.text, /\/auth\/v1\/verify\?token=/);
     await tab("auth", "users");
     await page.waitForSelector("#users tr[data-email='pending@example.com'] [data-status=unconfirmed]");
@@ -1364,10 +1366,11 @@ describe("dashboard in a real browser", { skip: !ADMIN && "set BAAS_TEST_PG_URL"
     const { codeFor, stepAt } = await import("../src/totp.js");
     const email = "mfa-user@example.com";
     const su = await (await rest("/auth/v1/signup", { method: "POST", body: JSON.stringify({ email, password: "secret123" }) })).json();
+    assert.ok(su && typeof su === "object" && "access_token" in su && typeof su.access_token === "string");
     const call = async (path: string, token: string, body: unknown = {}) => (await rest(path, { method: "POST", body: JSON.stringify(body), headers: { authorization: `Bearer ${token}` } })).json();
-    const factor = await call("/auth/v1/factors", su.access_token);
-    const challenge = await call(`/auth/v1/factors/${factor.id}/challenge`, su.access_token);
-    const upgraded = await call(`/auth/v1/factors/${factor.id}/verify`, su.access_token, { challenge_id: challenge.id, code: codeFor(factor.totp.secret, stepAt(Date.now())) });
+    const factor = await call("/auth/v1/factors", su.access_token) as { id: string; totp: { secret: string } };
+    const challenge = await call(`/auth/v1/factors/${factor.id}/challenge`, su.access_token) as { id: string };
+    const upgraded = await call(`/auth/v1/factors/${factor.id}/verify`, su.access_token, { challenge_id: challenge.id, code: codeFor(factor.totp.secret, stepAt(Date.now())) }) as { access_token: string; refresh_token: string };
     assert.ok(upgraded.access_token);
 
     await tab("auth", "users");
@@ -1431,14 +1434,14 @@ describe("dashboard in a real browser", { skip: !ADMIN && "set BAAS_TEST_PG_URL"
     await page.fill("#sql-input", "delete from public.notes");
     await page.click("#run-sql");
     await page.waitForSelector("#sql-output .notice:has-text('DELETE')");
-    const svc = (await t.api("GET", `/v1/projects/${ref}/api-keys`, { token: owner })).json.service_role;
+    const svc = (await t.api("POST", `/v1/projects/${ref}/api-keys/service`, { token: owner })).json.service_role;
     assert.deepEqual(await (await rest("/rest/v1/notes", {}, svc)).json(), []);
     await tab("backups");
     await page.click("[data-action=restore]");
     await page.fill("dialog input[name=typed]", "shop");
     await page.click("dialog button[type=submit]");
     await toast("Restored");
-    const back = await (await rest("/rest/v1/notes?order=id", {}, svc)).json();
+    const back = await (await rest("/rest/v1/notes?order=id", {}, svc)).json() as { body: string }[];
     assert.ok(back.some((x: any) => x.body === "edited note"), "restored data is visible again");
     await shot("12-backups");
   });
@@ -1498,7 +1501,7 @@ describe("dashboard in a real browser", { skip: !ADMIN && "set BAAS_TEST_PG_URL"
     await saveSettings();
     t.platform.dir.forget(ref);
     const ok = await rest("/auth/v1/signup", { method: "POST", body: JSON.stringify({ email: "late@example.com", password: "secret123" }) });
-    assert.equal((await ok.json()).expires_in, 900);
+    assert.equal((await ok.json() as { expires_in: number }).expires_in, 900);
     await page.fill("#set-minpw", "3");
     await saveSettings(400);
     await toast("invalid value for password_min_length");
@@ -1512,8 +1515,14 @@ describe("dashboard in a real browser", { skip: !ADMIN && "set BAAS_TEST_PG_URL"
     t.platform.dir.forget(ref);
 
     await tab("settings");
-    await page.fill("#set-env", "GREETING=hola");
+    await page.fill("#set-env", "GREETING");
+    assert.equal(await page.getAttribute("#set-env-value", "type"), "password");
+    await page.fill("#set-env-value", "hola");
     await saveSettings();
+    await page.waitForSelector("#env-names code");
+    assert.equal(await page.inputValue("#set-env-value"), "");
+    assert.match((await page.textContent("#env-names"))!, /GREETING/);
+    assert.doesNotMatch((await page.textContent("#env-names"))!, /hola/);
     await page.selectOption("#set-plan", "pro");
     await page.click("#save-plan");
     await toast("Plan updated");
@@ -1673,6 +1682,10 @@ describe("dashboard in a real browser", { skip: !ADMIN && "set BAAS_TEST_PG_URL"
     // Turn it on: key, then a code from it, then the recovery codes.
     await np.click("#avatar");
     await np.click("#menu-mfa");
+    await np.waitForSelector("canvas#mfa-qr");
+    await np.waitForSelector("#mfa-open");
+    if (await np.isVisible("#mfa-secret code")) throw new Error("Manual enrollment key visible by default");
+    await np.click("#mfa-manual summary");
     await np.waitForSelector("#mfa-secret code");
     const secret = (await np.locator("#mfa-secret code").first().textContent())!.trim();
     assert.match(secret, /^[A-Z2-7]{20,}$/);
@@ -1706,7 +1719,7 @@ describe("dashboard in a real browser", { skip: !ADMIN && "set BAAS_TEST_PG_URL"
     await np.fill("#login-password", "secure-password-1");
     await np.click("#signin-member");
     await np.waitForSelector("#code-form, #member-error:not([hidden])");
-    assert.equal(await np.locator("#member-error:not([hidden])").count(), 0, await np.locator("#member-error").textContent().catch(() => "no error element"));
+    assert.equal(await np.locator("#member-error:not([hidden])").count(), 0, await np.locator("#member-error").textContent().catch(() => "no error element") ?? undefined);
     await np.fill("#login-code", "123456");
     await np.click("#verify-code");
     await np.locator("#code-error:not([hidden])").waitFor();
@@ -1813,13 +1826,16 @@ describe("dashboard in a real browser", { skip: !ADMIN && "set BAAS_TEST_PG_URL"
     await cdp.send("WebAuthn.enable");
     const { authenticatorId } = await cdp.send("WebAuthn.addVirtualAuthenticator", { options: { protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true } });
     const out = await pk.evaluate(async ({ url, anon }) => {
-      const { createClient } = await import("/client.js");
+      const sdkPath: string = "/client.js";
+      const { createClient }: typeof import("../src/client.js") = await import(sdkPath);
       const c = createClient(url, anon, {});
       const level = async () => (await c.auth.mfa.getAuthenticatorAssuranceLevel()).data?.currentLevel;
       const signUp = await c.auth.signUp({ email: "browser-pk@example.com", password: "password-123" });
       const reg = await c.auth.mfa.webauthn.register({ friendlyName: "virtual key" });
       const afterRegister = await level();
-      const factor = (await c.auth.getUser()).data?.user.factors?.[0];
+      const factors = (await c.auth.getUser()).data?.user.factors;
+      if (!Array.isArray(factors) || !factors[0]) throw new Error("Expected a registered factor");
+      const factor = factors[0];
       await c.auth.signOut();
       await c.auth.signInWithPassword({ email: "browser-pk@example.com", password: "password-123" });
       const beforeUse = await level();
@@ -1870,7 +1886,8 @@ describe("dashboard in a real browser", { skip: !ADMIN && "set BAAS_TEST_PG_URL"
     await cdp.send("WebAuthn.enable");
     const { authenticatorId } = await cdp.send("WebAuthn.addVirtualAuthenticator", { options: { protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true } });
     const out = await pk.evaluate(async ({ url, anon }) => {
-      const { createClient } = await import("/client.js");
+      const sdkPath: string = "/client.js";
+      const { createClient }: typeof import("../src/client.js") = await import(sdkPath);
       const c = createClient(url, anon, {});
       const level = async () => (await c.auth.mfa.getAuthenticatorAssuranceLevel()).data?.currentLevel;
       const up = await c.auth.signUpWithPasskey({ displayName: "virtual", data: { via: "passkey" } });

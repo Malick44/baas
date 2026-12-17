@@ -68,11 +68,14 @@ const platform = await createPlatform({
 if (platform.migrations.length) console.log(`applied migrations: ${platform.migrations.join(", ")}`);
 if (platform.initialMembers !== "disabled") console.log(`initial owner/admin setup: ${platform.initialMembers}`);
 
-platform.start().catch((e) => { console.error("could not start background work:", e); process.exit(1); });
+await platform.start();
 // Listen before the first housekeeping run: a base backup waits for the database to archive its WAL, and with the archive in the
 // shared store the database uploads that WAL to this very server.
-const ports = await platform.listen({ api: Number(process.env.PORT ?? 8080), gateway: gatewayPort });
-void platform.housekeep().then((r) => console.log("housekeeping:", JSON.stringify(r))).catch((e) => console.error("housekeeping failed:", e));
+const ports = await platform.listen({ api: Number(process.env.PORT ?? 8080), gateway: gatewayPort, host: process.env.BAAS_LISTEN_HOST });
+if (platform.coordinator.isLeader()) void platform.housekeep().then((report) => {
+  const failures = Object.keys(report).filter((key) => report[key] === "failed");
+  if (failures.length) console.error("Housekeeping failed for", failures.join(", "));
+}).catch(() => console.error("Housekeeping failed"));
 console.log(platform.ai.available ? `AI assistant on (${platform.ai.model})` : "AI assistant off (set ANTHROPIC_API_KEY, or OPENAI_API_KEY / BAAS_AI_BASE_URL for an OpenAI-style provider)");
 console.log(`management API + dashboard on :${ports.api}, data plane on :${ports.gateway} (<ref>.${process.env.BAAS_GATEWAY_DOMAIN ?? "localhost"})`);
 

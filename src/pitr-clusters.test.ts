@@ -74,7 +74,7 @@ describe("point-in-time recovery for projects on added clusters", { skip: (!ADMI
     const r = await restore(p.ref, new Date().toISOString());
     assert.equal(r.status, 409);
     assert.match(r.json.error, /cluster bare.*no WAL archive directory/);
-    const b = await t.api("POST", `/v1/projects/${p.ref}/pitr/base-backup`, { token: owner });
+    const b = await t.api("POST", "/v1/admin/clusters/bare/pitr/base-backup", { headers: op });
     assert.equal(b.status, 500);
     assert.match(b.json.error, /no WAL archive directory registered/);
     const main = await project("on-main", "main");
@@ -94,7 +94,7 @@ describe("point-in-time recovery for projects on added clusters", { skip: (!ADMI
     const s0 = (await status(p.ref)).json;
     assert.equal(s0.enabled, true);
     assert.equal(s0.window, null);
-    const b = await t.api("POST", `/v1/projects/${p.ref}/pitr/base-backup`, { token: owner });
+    const b = await t.api("POST", "/v1/admin/clusters/east/pitr/base-backup", { headers: op });
     assert.equal(b.status, 201, b.text);
     assert.equal(b.json.status, "complete");
     const row = (await t.platform.control.pool.query(`SELECT cluster_id, path FROM pitr_base_backups WHERE id = $1`, [b.json.id])).rows[0];
@@ -106,7 +106,7 @@ describe("point-in-time recovery for projects on added clusters", { skip: (!ADMI
     assert.equal(s.base_backups.length, 1);
     const main = await project("main-after", "main");
     assert.equal((await status(main.ref)).json.window, null, "another cluster's backups are not this one's window");
-    assert.equal((await t.api("POST", `/v1/projects/${p.ref}/pitr/base-backup`, { token: await t.token(owner, "admin") })).status, 403, "owners only");
+    assert.equal((await t.api("POST", `/v1/projects/${p.ref}/pitr/base-backup`, { token: owner })).status, 403, "operator required on added clusters too");
   });
 
   it("brings back a dropped table on the added cluster, leaving its neighbour alone", async () => {
@@ -156,7 +156,7 @@ describe("point-in-time recovery for projects on added clusters", { skip: (!ADMI
   it("recovers a project moved onto the cluster only from the moment it arrived", async () => {
     const mp = await project("mover", "main");
     await t.sql(owner, mp.ref, "create table public.t (n int); insert into public.t values (1)");
-    await t.api("POST", `/v1/projects/${mp.ref}/pitr/base-backup`, { token: owner }).then(() => {}); // main: not archiving, refused
+    assert.equal((await t.api("POST", "/v1/admin/clusters/main/pitr/base-backup", { headers: op })).status, 500, "main is not archiving");
     await t.platform.pitr!.takeBaseBackup("east"); // so the window on east predates the move
     await sleep(1200);
     const beforeMove = await now(mp.ref);

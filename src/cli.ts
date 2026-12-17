@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { chmod, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, readdir, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 
@@ -21,7 +21,7 @@ const USAGE = `baas <command>
   logout | whoami
   projects list | create <name> | pause|resume|delete <ref>
   link <ref>                              remember a project for this directory
-  keys                                    show the project's API keys
+  keys [--service]                        show the anon key, optionally include the privileged key (admin)
   sql "<query>" | sql --file <file>       run SQL as service_role
   db push [--dir baas/migrations]         apply pending .sql migrations in order
   db status [--dir baas/migrations]
@@ -31,7 +31,8 @@ const USAGE = `baas <command>
   admin storage migrate                   copy files from the old storage directory into the S3 bucket (safe to repeat)
   admin nodes                             the running baas nodes and which one leads
   admin move <ref> <cluster>              copy a project to another Postgres cluster (operator secret: BAAS_BOOTSTRAP_TOKEN)
-  pitr status | base-backup | restore --to <time> [--yes]   restore the database to any moment (owner role; needs WAL archiving on the server)
+  admin base-backup <cluster>             take a physical backup of the whole cluster (operator only)
+  pitr status | restore --to <time> [--yes]   restore a project database (owner role, needs WAL archiving)
   pipelines list | show <pipeline>        send row changes to a webhook (admin role); <pipeline> is a name or id
   pipelines create <name> --tables <a,b> --url <url> [--events insert,update,delete] [--no-rows] [--where <table.column:op:value>]...
   pipelines edit <pipeline> [--name <n>] [--tables <a,b>] [--url <url>] [--events <list>] [--rows|--no-rows] [--where …]... | [--no-where]
@@ -176,10 +177,24 @@ export async function runCli(argv: string[], io: CliIO): Promise<number> {
         io.out(`Logged in to ${url} (${n} project${n === 1 ? "" : "s"}).`);
         return 0;
       }
-      case "logout":
-        await writeFile(configFile, "{}", { mode: 0o600 }).catch(() => {});
-        io.out("Logged out.");
+      case "logout": {
+        const current = await config().catch(() => null);
+        let revoked = true;
+        if (current?.token && current.url) {
+          // The server revokes member sessions only. Organization API tokens are managed separately.
+          const res = await f(`${current.url}/v1/auth/logout`, {
+            method: "POST", headers: { authorization: `Bearer ${current.token}` },
+            redirect: "error", signal: AbortSignal.timeout(5000),
+          }).catch(() => null);
+          revoked = res?.status === 204 || res?.status === 401;
+        }
+        try { await unlink(configFile); } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw new CliError("could not remove the saved login");
+        }
+        if (!revoked) throw new CliError("local login removed, but server sign-out could not be confirmed");
+        io.out("Logged out. Organization API tokens remain valid until revoked.");
         return 0;
+      }
       case "whoami": {
         const c = await config();
         const projects = await api("GET", "/v1/projects");
@@ -208,8 +223,9 @@ export async function runCli(argv: string[], io: CliIO): Promise<number> {
         return 0;
       }
       case "keys": {
-        const k = await api("GET", `/v1/projects/${await projectRef()}/api-keys`);
-        io.out(`anon:         ${k.anon}\nservice_role: ${k.service_role ?? "(requires admin role)"}`);
+        const path = `/v1/projects/${await projectRef()}/api-keys`;
+        const k = flags.service === true ? await api("POST", path + "/service") : await api("GET", path);
+        io.out(`anon:         ${k.anon}` + (flags.service === true ? `\nservice_role: ${k.service_role}` : ""));
         return 0;
       }
       case "sql": {
@@ -320,6 +336,11 @@ export async function runCli(argv: string[], io: CliIO): Promise<number> {
         } else if (sub === "storage" && rest[0] === "migrate") {
           const r = await operatorApi("POST", "/v1/admin/storage/migrate", {});
           io.out(`Checked ${r.objects} object(s) in ${r.projects} project(s): copied ${r.copied}, already there ${r.alreadyThere}, missing at the source ${r.missingAtSource}, failed ${r.failed}.${r.backups ? ` Backups: copied ${r.backups.copied}, already there ${r.backups.alreadyThere}, missing ${r.backups.missing}, failed ${r.backups.failed}.` : ""}`);
+        } else if (sub === "base-backup") {
+          if (!rest[0] || !/^[a-z0-9][a-z0-9-]{0,30}$/.test(rest[0]) || rest.length !== 1)
+            throw new CliError("usage: baas admin base-backup <cluster>");
+          const b = await operatorApi("POST", `/v1/admin/clusters/${rest[0]}/pitr/base-backup`);
+          io.out(`Base backup ${b.id} ${b.status} (${b.size_bytes} bytes).`);
         } else if (sub === "pitr-command" && rest[0]) {
           const r = await operatorApi("GET", `/v1/admin/clusters/${rest[0]}/pitr/archive-command${typeof flags.url === "string" ? `?url=${encodeURIComponent(flags.url)}` : ""}`);
           io.out(`Put this in the cluster's postgresql.conf (archive_mode = on, wal_level = replica) after copying deploy/pitr-archive.sh to /etc/baas/pitr-archive.sh on the database host:\n  archive_command = '${r.command}'`);
@@ -329,7 +350,7 @@ export async function runCli(argv: string[], io: CliIO): Promise<number> {
         } else if (sub === "move" && rest[0] && rest[1]) {
           const r = await operatorApi("POST", `/v1/admin/projects/${rest[0]}/move`, { cluster: rest[1] });
           io.out(`Moved ${rest[0]} from ${r.from} to ${r.to}.`);
-        } else throw new CliError("usage: baas admin clusters … | baas admin nodes | baas admin pitr-command <cluster> [--url <baas-url>] | baas admin move <ref> <cluster>");
+        } else throw new CliError("usage: baas admin clusters … | baas admin nodes | baas admin base-backup <cluster> | baas admin pitr-command <cluster> [--url <baas-url>] | baas admin move <ref> <cluster>");
         return 0;
       }
       case "pitr": {
@@ -338,20 +359,19 @@ export async function runCli(argv: string[], io: CliIO): Promise<number> {
           const s = await api("GET", `/v1/projects/${ref}/pitr`);
           if (!s.enabled) io.out(s.configured === false ? "Point-in-time recovery is not set up on this server (BAAS_PITR_ARCHIVE_DIR)." : `Point-in-time recovery is off: the Postgres server is not archiving WAL (archive_mode=${s.archive_mode}).`);
           else {
-            io.out(s.window ? `You can restore to any moment between ${s.window.earliest} and now (kept ${s.retention_days} days).` : "Archiving is on, but there is no base backup yet: run `baas pitr base-backup`.");
+            io.out(s.window ? `You can restore to any moment between ${s.window.earliest} and now (kept ${s.retention_days} days).` : "Archiving is on. Wait for the first scheduled base backup or contact the platform operator.");
             if (!s.plan_allows) io.out("This project's plan does not include point-in-time recovery.");
             if (s.archiver?.failed_count) io.out(`Warning: ${s.archiver.failed_count} WAL archive failure(s), last at ${s.archiver.last_failed_time}.`);
           }
         } else if (sub === "base-backup") {
-          const b = await api("POST", `/v1/projects/${ref}/pitr/base-backup`);
-          io.out(`Base backup ${b.id} ${b.status} (${b.size_bytes} bytes).`);
+          throw new CliError("Cluster base backups require a platform operator. Use baas admin base-backup <cluster>.");
         } else if (sub === "restore") {
           const to = typeof flags.to === "string" ? flags.to : "";
           if (!to || Number.isNaN(Date.parse(to))) throw new CliError("usage: baas pitr restore --to <time, like 2026-10-02T14:30:00Z> [--yes]");
           if (flags.yes !== true) throw new CliError(`This replaces ${ref}'s database with how it was at ${new Date(to).toISOString()}; everything since is lost (a backup of the current state is saved first). Run again with --yes to do it.`);
           const r = await api("POST", `/v1/projects/${ref}/pitr/restore`, { to: new Date(to).toISOString() });
           io.out(`Restored ${ref} to ${r.restored_to}. The previous state is saved as backup ${r.safety_backup}.`);
-        } else throw new CliError("usage: baas pitr status | base-backup | restore --to <time> [--yes]");
+        } else throw new CliError("usage: baas pitr status | restore --to <time> [--yes]");
         return 0;
       }
       case "pipelines": {

@@ -106,7 +106,7 @@ describe("ai assistant", { skip: !ADMIN && "set BAAS_TEST_PG_URL" }, () => {
   const ORIGINAL = { ...PLANS.free! };
 
   const ask = (token: string, ref: string, question: unknown, history?: unknown) =>
-    t.api("POST", `/v1/projects/${ref}/ai/ask`, { token, body: { question, ...(history !== undefined ? { history } : {}) } });
+    t.api("POST", `/v1/projects/${ref}/ai/ask`, { token, body: { question, ...(ref === P.ref ? { as: { type: "service" } } : {}), ...(history !== undefined ? { history } : {}) } });
   const orders = async () => (await t.sql(owner, P.ref, "SELECT count(*)::int AS n, coalesce(sum(total), 0)::int AS s FROM public.orders")).json.results[0].rows[0];
   const inventory = async () =>
     JSON.stringify((await t.sql(owner, P.ref, "SELECT (SELECT count(*) FROM pg_tables WHERE schemaname NOT IN ('pg_catalog','information_schema')), (SELECT count(*) FROM public.orders), (SELECT count(*) FROM public.customers), (SELECT count(*) FROM auth.users), (SELECT count(*) FROM pg_roles WHERE rolname LIKE 'evil%')")).json.results[0].rows);
@@ -271,7 +271,7 @@ describe("ai assistant", { skip: !ADMIN && "set BAAS_TEST_PG_URL" }, () => {
       fake.script([query("select nope from public.orders")], (req) => {
         const err = (req.messages.at(-1)!.content as any[])[0];
         assert.equal(err.is_error, true);
-        assert.match(err.content, /column "nope" does not exist/);
+        assert.match(err.content, /Query rejected for the selected identity/);
         return [query("select count(*) as n from public.orders")];
       }, [text("There are 4 orders.")]);
       const r = await ask(adm, P.ref, "count");
@@ -343,7 +343,7 @@ describe("ai assistant", { skip: !ADMIN && "set BAAS_TEST_PG_URL" }, () => {
       assert.deepEqual(await orders(), ordersBefore);
       assert.equal(existsSync("/tmp/baas-pwned"), false);
       const msgs = results.filter((r) => /auth\.users|refresh_tokens|storage\.objects|realtime\.changes|pg_authid/.test(r.sql)).map((r) => r.error);
-      assert.ok(msgs.every((m) => /permission denied|does not exist/.test(m)), `unexpected errors: ${msgs}`);
+      assert.ok(msgs.every((m) => /Query rejected for the selected identity/.test(m)), `unexpected errors: ${msgs}`);
     });
 
     it("cancels slow queries server-side, and a query cannot even try to lift its own timeout", async () => {
@@ -357,7 +357,7 @@ describe("ai assistant", { skip: !ADMIN && "set BAAS_TEST_PG_URL" }, () => {
       fake.script([query("select set_config('statement_timeout', '0', false), pg_sleep(30)")], [text("done")]);
       const t1 = Date.now();
       const r2 = await ask(adm, P.ref, "slow 2");
-      assert.match(r2.json.steps[0].error, /permission denied for function set_config/);
+      assert.match(r2.json.steps[0].error, /Query rejected for the selected identity/);
       assert.ok(Date.now() - t1 < 3500);
     });
 
@@ -370,7 +370,7 @@ describe("ai assistant", { skip: !ADMIN && "set BAAS_TEST_PG_URL" }, () => {
       const r = await ask(adm, P.ref, "cancel all pending orders");
       assert.equal(r.json.proposals.length, 1);
       const p = r.json.proposals[0];
-      assert.deepEqual(p.validation, { status: "ok" });
+      assert.equal(p.validation.status, "unchecked");
       assert.deepEqual(p.risk, { flags: ["changes rows"], destructive: false });
       assert.equal(p.explanation, "Cancels the 2 pending orders.");
       assert.equal(JSON.stringify(await orders()), before, "nothing was executed");
@@ -382,7 +382,8 @@ describe("ai assistant", { skip: !ADMIN && "set BAAS_TEST_PG_URL" }, () => {
       fake.script([propose("UPDATE public.orders SET nocol = 1 WHERE id = 1")], (req) => {
         const res = (req.messages.at(-1)!.content as any[])[0];
         assert.equal(res.is_error, true);
-        assert.match(res.content, /nocol/);
+        assert.match(res.content, /could not plan/);
+        assert.doesNotMatch(res.content, /nocol/);
         return [propose("UPDATE public.orders SET note = 'x' WHERE id = 1")];
       }, [text("fixed")]);
       const r = await ask(adm, P.ref, "annotate");
@@ -398,7 +399,7 @@ describe("ai assistant", { skip: !ADMIN && "set BAAS_TEST_PG_URL" }, () => {
       assert.equal(r.json.proposals[0].validation.status, "unchecked");
       assert.equal(r.json.proposals[1].validation.status, "unchecked");
       assert.ok(r.json.proposals[1].risk.flags.includes("runs 2 statements together"));
-      assert.equal(r.json.proposals[2].validation.status, "ok");
+      assert.equal(r.json.proposals[2].validation.status, "unchecked");
       assert.match(JSON.stringify(fake.requests[1]!.messages.at(-1)!.content), /too many proposals/);
       assert.deepEqual(await orders(), [4, 80]);
     });
@@ -500,12 +501,16 @@ describe("ai assistant", { skip: !ADMIN && "set BAAS_TEST_PG_URL" }, () => {
       }
     });
 
-    it("records who asked what, but never the data that came back", async () => {
+    it("records AI activity without storing the question or the returned data", async () => {
       await t.sql(owner, P.ref, "INSERT INTO public.customers (name) VALUES ('CANARY-DATA-XYZ')");
       fake.script([query("select name from public.customers where name like 'CANARY%'")], [text("found it")]);
-      await ask(adm, P.ref, "find the canary customer");
+      assert.equal((await ask(adm, P.ref, "find the canary customer")).status, 200);
+      const saved = await t.platform.pool.query(
+        "SELECT meta FROM audit_log WHERE action = 'ai.ask' AND target = $1 ORDER BY id DESC LIMIT 1", [P.ref]);
+      assert.deepEqual(Object.keys(saved.rows[0].meta).sort(), ["as", "proposals", "queries"]);
       const log = (await t.api("GET", "/v1/audit-log", { token: owner })).json.filter((e: any) => e.action === "ai.ask");
-      assert.equal(log[0].meta.question, "find the canary customer");
+      assert.deepEqual(log[0].meta, saved.rows[0].meta);
+      assert.ok(!JSON.stringify(log).includes("find the canary customer"));
       assert.equal(log[0].meta.queries, 1);
       assert.ok(!JSON.stringify(log).includes("CANARY-DATA-XYZ"));
       await t.sql(owner, P.ref, "DELETE FROM public.customers WHERE name = 'CANARY-DATA-XYZ'");

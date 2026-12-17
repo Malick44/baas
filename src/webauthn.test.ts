@@ -249,7 +249,9 @@ describe("passkeys as a second factor", { skip: !ADMIN && "set BAAS_TEST_PG_URL"
     const u2 = await fresh();
     await register(u2, new SoftAuthenticator());
     assert.equal((await gw("DELETE", `/auth/v1/admin/users/${u2.id}/factors`, { key: p.service })).status, 204);
-    assert.equal((await gw("GET", "/auth/v1/user", { key: u2.token })).json.factors.length, 0);
+    assert.equal((await gw("GET", "/auth/v1/user", { key: u2.token })).status, 401, "the upgraded session has ended");
+    const listed = (await gw("GET", "/auth/v1/admin/users?per_page=200", { key: p.service })).json.users;
+    assert.deepEqual(listed.find((user: { id: string }) => user.id === u2.id).factors, []);
   });
 
   it("can require user verification, and passkeys do not mix with authenticator codes", async () => {

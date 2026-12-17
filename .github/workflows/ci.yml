@@ -2,7 +2,8 @@ name: ci
 on:
   push: { branches: [main] }
   pull_request:
-concurrency: { group: "ci-${{ github.ref }}", cancel-in-progress: true }
+# A new push must not interrupt a deployment already in progress.
+concurrency: { group: "ci-${{ github.ref }}", cancel-in-progress: "${{ github.event_name == 'pull_request' }}" }
 permissions: { contents: read }
 
 jobs:
@@ -41,6 +42,7 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - run: node --check dashboard/app.js
+      - run: node --test scripts/deploy-main.test.mjs
       - run: npm test
       - name: Install Chromium for the browser tests
         run: |
@@ -82,3 +84,24 @@ jobs:
         run: SMOKE_NODES=2 scripts/smoke.sh
       - name: Smoke test keeping object files in an S3 server, on two nodes with no shared storage
         run: SMOKE_S3=1 SMOKE_NODES=2 scripts/smoke.sh
+
+  deploy:
+    name: Request deployment of tested main commit
+    needs: [test, compose-smoke]
+    if: >-
+      success() && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      github.event.deleted == false && vars.MAIN_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: main-deploy
+    permissions: { contents: read }
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ github.sha }}", persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Submit the tested revision if still current
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPLOY_WEBHOOK_URL: ${{ secrets.DEPLOY_WEBHOOK_URL }}
+        run: node scripts/deploy-main.mjs

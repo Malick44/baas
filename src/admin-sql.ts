@@ -34,7 +34,7 @@ export class ProjectAdmin {
       if (err instanceof HttpError) throw err;
       const e = err as { code?: string; message?: string; position?: string };
       if (e.code === "57014") throw new HttpError(408, "query cancelled: it ran too long");
-      if (e.code && /^[0-9A-Z]{5}$/.test(e.code)) throw new HttpError(400, `${e.message ?? "SQL error"}${e.position ? ` (at position ${e.position})` : ""}`);
+      if (e.code && /^[0-9A-Z]{5}$/.test(e.code)) throw new HttpError(400, `Database rejected statement (${e.code})${e.position && /^\d+$/.test(e.position) ? ` at position ${e.position}` : ""}`);
       throw err;
     }
   }

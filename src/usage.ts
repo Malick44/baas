@@ -7,6 +7,17 @@ import type { StorageService } from "./storage.js";
 
 export type RequestLog = { at: string; method: string; path: string; status: number; ms: number };
 
+/** Keep route categories, never object names, user IDs, provider names or request parameters. */
+export function logPath(url: string): string {
+  const path = url.split(/[?#]/, 1)[0]!;
+  if (/^\/rest\/v1\/(rpc\/)?[A-Za-z_][A-Za-z0-9_-]{0,62}$/.test(path)) return path;
+  if (/^\/functions\/v1\/[a-z0-9-]{1,40}$/.test(path)) return path;
+  if (path.startsWith("/storage/v1/bucket")) return "/storage/v1/bucket";
+  if (path.startsWith("/storage/v1/object")) return "/storage/v1/object";
+  const service = serviceOf(path);
+  return service === "other" ? "/other" : "/" + service + "/v1";
+}
+
 type Counter = { requests: number; errors: number; egress: number };
 export const SERVICES = ["rest", "auth", "storage", "functions", "realtime"] as const;
 export type Service = (typeof SERVICES)[number] | "other";
@@ -27,9 +38,7 @@ export class UsageService {
   private pending = new Map<string, Counter>();
   /** Keyed "ref|hourStartMs|service"; flushed with the daily counters. */
   private hourly = new Map<string, Bucket>();
-  private buckets = new Map<string, { tokens: number; at: number }>();
-  private today = new Map<string, { at: number; requests: number }>();
-  private overDb = new Set<string>();
+
   /** Requests not yet written to request_logs, so any node can show the logs of requests every node served. */
   private pendingLogs: Array<RequestLog & { ref: string }> = [];
   private admin: pg.Pool;
@@ -37,8 +46,8 @@ export class UsageService {
   private logTimer?: NodeJS.Timeout;
 
   constructor(private control: ControlPlane, adminUrl: string, private storage?: StorageService, private now: () => number = Date.now,
-    /** How many nodes share the load; each enforces its share of the rate limit. */ private nodes: () => number = () => 1) {
-    this.admin = new pg.Pool({ connectionString: adminUrl, max: 2 });
+    /** Peer count helps size daily reservations near the cap. */ private nodes: () => number = () => 1) {
+    this.admin = new pg.Pool({ connectionString: adminUrl, max: 2, connectionTimeoutMillis: 5000, query_timeout: 30_000 });
     this.admin.on("error", () => {});
   }
 
@@ -71,71 +80,62 @@ export class UsageService {
     return c;
   }
 
-  private async persistedToday(ref: string): Promise<number> {
-    const hit = this.today.get(ref);
-    if (hit && this.now() - hit.at < 30_000) return hit.requests;
-    const r = await this.control.pool.query(`SELECT requests FROM usage_daily WHERE ref = $1 AND day = (now() AT TIME ZONE 'utc')::date`, [ref]);
-    const requests = Number(r.rows[0]?.requests ?? 0);
-    this.today.set(ref, { at: this.now(), requests });
-    return requests;
-  }
-
-  /**
-   * With several nodes the limits are shared exactly through the control database: a project's tokens live in one bucket and a node
-   * takes a short lease from it (about a tenth of a second of traffic) and spends it locally, so a lopsided balancer is not throttled
-   * harder than an even one and the plan's limit holds in total. Daily quota is claimed in blocks that shrink as the cap nears.
-   * If the database cannot be reached the node falls back to its share of the limit, so requests still get answered.
-   */
-  private leases = new Map<string, { tokens: number; until: number }>();
-  private blocks = new Map<string, { left: number; day: number }>();
+  /** Use the shared ledger even during startup, before peer discovery completes.
+   * A failed reservation cannot safely be replaced by an independent local budget. */
+  private leases = new Map<string, { tokens: number; until: number; rps: number; burst: number }>();
+  private blocks = new Map<string, { left: number; day: number; cap: number }>();
+  private reservations = new Map<string, { tail: Promise<void>; depth: number }>();
 
   private async takeShared(ref: string, plan: ReturnType<typeof planOf>): Promise<void> {
+    // Concurrent misses must not overwrite each other's unspent database grants.
+    const queue = this.reservations.get(ref) ?? { tail: Promise.resolve(), depth: 0 };
+    if (queue.depth >= plan.burst) throw new HttpError(429, "rate limit exceeded", { "retry-after": "1" });
+    this.reservations.set(ref, queue);
+    queue.depth++;
+    const current = queue.tail.then(() => this.reserve(ref, plan));
+    // Propagate a failed claim to the existing queue instead of retrying per waiter.
+    queue.tail = current;
+    try {
+      await current;
+    } finally {
+      if (--queue.depth === 0) this.reservations.delete(ref);
+    }
+  }
+
+  private async reserve(ref: string, plan: ReturnType<typeof planOf>): Promise<void> {
     const t = this.now();
     const lease = this.leases.get(ref);
-    if (lease && lease.until > t && lease.tokens >= 1) lease.tokens--;
+    if (lease && lease.rps === plan.rps && lease.burst === plan.burst && lease.until > t && lease.tokens >= 1) lease.tokens--;
     else {
       const want = Math.max(1, Math.min(plan.burst, Math.ceil(plan.rps / 10)));
       const n = (await this.control.pool.query<{ n: number }>(`SELECT baas_take_tokens($1, $2, $3, $4) AS n`, [`rps:${ref}`, plan.burst, plan.rps, want])).rows[0]!.n;
       if (n < 1) { this.leases.delete(ref); throw new HttpError(429, "rate limit exceeded", { "retry-after": "1" }); }
-      this.leases.set(ref, { tokens: n - 1, until: t + 500 });
+      this.leases.set(ref, { tokens: n - 1, until: t + 500, rps: plan.rps, burst: plan.burst });
       if (this.leases.size > 10_000) this.leases.delete(this.leases.keys().next().value!);
     }
     const day = Math.floor(t / 86_400_000);
     const block = this.blocks.get(ref);
-    if (block && block.day === day && block.left > 0) { block.left--; return; }
+    if (block && block.cap === plan.requestsPerDay && block.day === day && block.left > 0) { block.left--; return; }
     const n = (await this.control.pool.query<{ n: number }>(`SELECT baas_claim_day($1, 1000, $2, $3) AS n`, [ref, plan.requestsPerDay, Math.max(1, this.nodes())])).rows[0]!.n;
     if (n < 1) { this.blocks.delete(ref); throw new HttpError(429, "daily request quota exceeded", { "retry-after": "3600" }); }
-    this.blocks.set(ref, { left: n - 1, day });
+    this.blocks.set(ref, { left: n - 1, day, cap: plan.requestsPerDay });
     if (this.blocks.size > 10_000) this.blocks.delete(this.blocks.keys().next().value!);
   }
 
   async admit(ref: string, project: Resolved, req: FastifyRequest): Promise<void> {
     const plan = planOf(project.plan);
-    let shared = this.nodes() > 1;
-    if (shared) {
-      try { await this.takeShared(ref, plan); } catch (e) { if (e instanceof HttpError) throw e; shared = false; }
-    }
-    if (!shared) {
-      // One node (or the database unreachable): a token bucket in memory, `burst` requests at once refilled at `rps` a second,
-      // taking this node's share of the limit.
-      const share = Math.max(1, this.nodes());
-      const burst = Math.max(1, plan.burst / share), rps = plan.rps / share;
-      const t = this.now();
-      const b = this.buckets.get(ref) ?? { tokens: burst, at: t };
-      b.tokens = Math.min(burst, b.tokens + ((t - b.at) / 1000) * rps);
-      b.at = t;
-      if (b.tokens < 1) {
-        this.buckets.set(ref, b);
-        throw new HttpError(429, "rate limit exceeded", { "retry-after": "1" });
+    try {
+      await this.takeShared(ref, plan);
+      // Only the leader measures storage. Every writer must use the same recorded database size.
+      if (["POST", "PUT", "PATCH"].includes(req.method) && /^\/(rest|storage|v1\/projects\/[^/]+\/(rows|storage))\//.test(req.url)) {
+        const measured = await this.control.pool.query("SELECT db_bytes FROM usage_current WHERE ref=$1", [ref]);
+        if (Number(measured.rows[0]?.db_bytes ?? 0) > plan.dbBytes)
+          throw new HttpError(402, "database size quota exceeded: delete data or upgrade the plan");
       }
-      b.tokens -= 1;
-      this.buckets.set(ref, b);
-      if (this.buckets.size > 10_000) this.buckets.delete(this.buckets.keys().next().value!);
-      const used = (await this.persistedToday(ref).catch(() => 0)) + (this.counter(ref).requests);
-      if (used >= plan.requestsPerDay) throw new HttpError(429, "daily request quota exceeded", { "retry-after": "3600" });
+    } catch (err) {
+      if (err instanceof HttpError) throw err;
+      throw new HttpError(503, "quota service unavailable", { "retry-after": "1" });
     }
-    if (this.overDb.has(ref) && ["POST", "PUT", "PATCH"].includes(req.method) && /^\/(rest|storage)\//.test(req.url))
-      throw new HttpError(402, "database size quota exceeded: delete data or upgrade the plan");
     this.counter(ref).requests++;
   }
 
@@ -150,7 +150,7 @@ export class UsageService {
     if (status >= 500) b.serverErrors++;
     else if (status >= 400) b.clientErrors++;
     this.hourly.set(key, b);
-    this.pendingLogs.push({ ref, at: new Date(this.now()).toISOString(), method: req.method, path: req.url.split("?")[0]!.slice(0, 200), status, ms });
+    this.pendingLogs.push({ ref, at: new Date(this.now()).toISOString(), method: req.method, path: logPath(req.url), status, ms });
     if (this.pendingLogs.length > 5000) this.pendingLogs.splice(0, this.pendingLogs.length - 5000);
   }
 
@@ -164,7 +164,9 @@ export class UsageService {
     try {
       for (const [ref, list] of byRef) {
         await this.control.pool.query(
-          `INSERT INTO request_logs (ref, at, method, path, status, ms) SELECT $1, * FROM unnest($2::timestamptz[], $3::text[], $4::text[], $5::int[], $6::int[])`,
+          `INSERT INTO request_logs (ref, at, method, path, status, ms)
+           SELECT p.ref, batch.* FROM (SELECT ref FROM projects WHERE ref=$1 AND status NOT IN ('deleted','purged') FOR SHARE) p
+           CROSS JOIN unnest($2::timestamptz[], $3::text[], $4::text[], $5::int[], $6::int[]) batch`,
           [ref, list.map((l) => l.at), list.map((l) => l.method), list.map((l) => l.path), list.map((l) => l.status), list.map((l) => Math.min(2_000_000_000, Math.round(l.ms)))],
         );
         await this.control.pool.query(`DELETE FROM request_logs WHERE ref = $1 AND id <= (SELECT id FROM request_logs WHERE ref = $1 ORDER BY id DESC OFFSET 200 LIMIT 1)`, [ref]);
@@ -179,7 +181,7 @@ export class UsageService {
     await this.flushLogs(ref);
     const r = await this.control.pool.query<{ at: Date; method: string; path: string; status: number; ms: number }>(
       `SELECT at, method, path, status, ms FROM request_logs WHERE ref = $1 ORDER BY id DESC LIMIT 200`, [ref]);
-    return r.rows.map((x) => ({ at: x.at.toISOString(), method: x.method, path: x.path, status: x.status, ms: x.ms }));
+    return r.rows.map((x) => ({ at: x.at.toISOString(), method: x.method, path: logPath(x.path), status: x.status, ms: x.ms }));
   }
 
   private async flushHourly(): Promise<void> {
@@ -253,7 +255,7 @@ export class UsageService {
           [ref, c.requests, c.errors, c.egress],
         );
         await this.control.pool.query(`UPDATE projects SET last_request_at = now() WHERE ref = $1`, [ref]);
-        this.today.delete(ref);
+
       } catch {
         const back = this.counter(ref); // keep the counts for the next attempt
         back.requests += c.requests;
@@ -288,8 +290,6 @@ export class UsageService {
          ON CONFLICT (ref) DO UPDATE SET db_bytes = EXCLUDED.db_bytes, storage_bytes = EXCLUDED.storage_bytes, measured_at = now()`,
         [p.ref, dbBytes, storageBytes],
       );
-      if (dbBytes > planOf(p.plan).dbBytes) this.overDb.add(p.ref);
-      else this.overDb.delete(p.ref);
     }
   }
 
@@ -300,7 +300,9 @@ export class UsageService {
        WHERE ref = $1 AND day > (now() AT TIME ZONE 'utc')::date - $2::int ORDER BY day DESC`,
       [ref, Math.min(Math.max(days, 1), 90)],
     )).rows;
-    const current = (await this.control.pool.query(`SELECT db_bytes::bigint, storage_bytes::bigint, measured_at FROM usage_current WHERE ref = $1`, [ref])).rows[0] ?? null;
-    return { daily, current, over_db_quota: this.overDb.has(ref) };
+    const row = (await this.control.pool.query(`SELECT db_bytes::bigint, storage_bytes::bigint, measured_at, p.plan
+      FROM usage_current u JOIN projects p USING(ref) WHERE ref=$1`, [ref])).rows[0];
+    const current = row ? { db_bytes: row.db_bytes, storage_bytes: row.storage_bytes, measured_at: row.measured_at } : null;
+    return { daily, current, over_db_quota: !!row && Number(row.db_bytes) > planOf(row.plan).dbBytes };
   }
 }

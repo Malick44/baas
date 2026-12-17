@@ -63,10 +63,14 @@ describe("edge functions", { skip: !ADMIN && "set BAAS_TEST_PG_URL" }, () => {
     process.env.SECRET_HOST_VAR = "leak-me";
     const env = (await invoke(a, "env")).json;
     delete process.env.SECRET_HOST_VAR;
-    assert.deepEqual(Object.keys(env).sort(), ["MY_FLAG", "SUPABASE_ANON_KEY", "SUPABASE_SERVICE_ROLE_KEY", "SUPABASE_URL"]);
+    assert.deepEqual(Object.keys(env).sort(), ["MY_FLAG", "SUPABASE_ANON_KEY", "SUPABASE_URL"]);
+    assert.equal(env.MY_FLAG, "on");
     assert.equal(env.SUPABASE_URL, `http://${a.ref}.localhost:8081`);
     assert.equal(env.SUPABASE_ANON_KEY, a.anon);
-    assert.equal(env.SUPABASE_SERVICE_ROLE_KEY, a.service);
+    assert.equal(env.SUPABASE_SERVICE_ROLE_KEY, undefined);
+    await assert.rejects(h.control.updateSettings(h.owner, a.ref, {
+      function_env_patch: { SUPABASE_SERVICE_ROLE_KEY: "reserved" },
+    }), /reserved function variable/);
   });
 
   it("denies filesystem, subprocess and worker access", async () => {
@@ -157,11 +161,20 @@ describe("edge functions", { skip: !ADMIN && "set BAAS_TEST_PG_URL" }, () => {
     assert.ok((await h.control.listFunctions(h.owner, a.ref)).some((f: any) => f.name === "ver" && f.version === 2));
     await h.control.deleteFunction(h.owner, a.ref, "ver");
     assert.equal((await invoke(a, "ver")).status, 404);
+    const replacement = await deploy(a, "ver", `export default () => new Response("replacement")`);
+    assert.equal(replacement.version, 1);
+    assert.equal((await invoke(a, "ver")).text, "replacement");
+    await h.control.deleteFunction(h.owner, a.ref, "ver");
   });
 
-  it("records invocation logs", async () => {
+  it("records only failure categories and masks historical stderr", async () => {
     const logs = await svc.logsFor(a.ref, "boom");
-    assert.ok(logs.length >= 1 && logs[0]!.status === 500 && /kaboom/.test(logs[0]!.note ?? ""));
+    assert.equal(logs[0]!.status, 500);
+    assert.equal(logs[0]!.note, "function crashed");
+    const saved = await h.pool.query("SELECT note FROM function_logs WHERE ref = $1 AND name = 'boom'", [a.ref]);
+    assert.equal(saved.rows[0].note, "function crashed");
+    await h.pool.query("INSERT INTO function_logs (ref, at, name, status, ms, note) VALUES ($1, now(), 'legacy', 500, 1, 'legacy stderr')", [a.ref]);
+    assert.equal((await svc.logsFor(a.ref, "legacy"))[0]!.note, "function error");
     assert.deepEqual(await svc.logsFor(b.ref), []);
   });
 

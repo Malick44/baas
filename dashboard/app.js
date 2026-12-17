@@ -2,6 +2,8 @@
 // All DOM is built with h() and textContent; nothing is ever assigned via innerHTML.
 
 // ---------- helpers ----------
+import { clearLegacyState, newDrafts, responseGuard, storagePath } from "./session.js";
+import { enrollmentQr } from "./qr.js";
 const $app = document.getElementById("app");
 
 function h(tag, attrs, ...children) {
@@ -141,7 +143,7 @@ function dialog(title, build, { confirmLabel = "OK", danger = false, onSubmit, s
     dlg.addEventListener("close", () => { dlg.remove(); resolve(result); });
     document.body.append(dlg);
     dlg.showModal();
-    dlg.querySelector("input, textarea, select")?.focus();
+    if (!dlg.querySelector("#mfa-setup")) dlg.querySelector("input, textarea, select")?.focus();
   });
 }
 
@@ -153,20 +155,31 @@ const confirmBox = (title, text, { confirmLabel = "Confirm", danger = true, type
 
 // ---------- state and API ----------
 const S = { token: null, me: null, config: null, project: null, keys: null, tables: null };
-const tokenStore = () => (localStorage.getItem("baas.token") ? localStorage : sessionStorage);
+// Only tab-scoped login persists across reloads. Editor text stays in this page's memory.
+clearLegacyState(localStorage, sessionStorage);
+let drafts = newDrafts();
+function resetDrafts() {
+  drafts = newDrafts();
+  AI = { ref: null, entries: [], as: null };
+  SSTATE = { bucket: null, prefix: "" };
+  TSTATE = { table: null, offset: 0, limit: 50 };
+}
 
 async function api(method, path, body, { raw = false } = {}) {
+  const check = responseGuard(S, () => drafts);
   const res = await fetch(path, {
     method,
     headers: { authorization: `Bearer ${S.token}`, ...(body !== undefined ? { "content-type": "application/json" } : {}) },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
+  check();
   if (res.status === 401) {
     // During sign-in (no user yet) just report it; otherwise the session has ended.
     if (S.me) { logout(); throw new Error("Session expired. Please sign in again."); }
     throw new Error("That token was not accepted.");
   }
   const text = await res.text();
+  check();
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch { data = text; }
   if (data?.code === "password_change_required" && S.me?.member) {
@@ -183,16 +196,39 @@ const gwBase = (ref) => {
   return `${g.scheme}://${ref}.${g.domain}${g.port ? `:${g.port}` : ""}`;
 };
 
-/** Call the project's data plane with its service key (admins only). */
+async function serviceKey(ref) {
+  const token = S.token;
+  if (S.project?.ref !== ref || !["owner", "admin"].includes(S.me?.role)) throw new Error("Administrator access required.");
+  const result = await api("POST", `/v1/projects/${ref}/api-keys/service`);
+  if (S.token !== token || S.project?.ref !== ref || !result.service_role) throw new Error("Project or session changed.");
+  return result.service_role;
+}
+
+/** Keep table and user administration on the management origin. */
 async function gw(path, { method = "GET", body, headers = {}, rawBody, key } = {}) {
-  const k = key || S.keys?.service_role;
-  if (!k) throw new Error("This action needs the service key, which requires the admin role.");
-  const res = await fetch(`${gwBase(S.project.ref)}${path}`, {
-    method,
-    headers: { apikey: k, authorization: `Bearer ${k}`, ...(body !== undefined ? { "content-type": "application/json" } : {}), ...headers },
+  const ref = S.project.ref;
+  if (!key && path.startsWith("/rest/v1/")) {
+    if (!/^\/rest\/v1\/[a-zA-Z_][a-zA-Z0-9_]{0,62}(?:\?|$)/.test(path)) throw new Error("Unsupported table name");
+    return api(method, `/v1/projects/${ref}/rows/${path.slice("/rest/v1/".length)}`, body, { raw: true });
+  }
+  if (!key && path.startsWith("/auth/v1/admin/users"))
+    return api(method, `/v1/projects/${ref}/auth-users${path.slice("/auth/v1/admin/users".length)}`, body, { raw: true });
+  if (!key && path.startsWith("/auth/v1/")) {
+    key = S.keys?.anon;
+    if (!key) throw new Error("Project or session changed.");
+  }
+  const check = responseGuard(S, () => drafts);
+  const storage = !key && path.startsWith("/storage/v1/");
+  if (!storage && !key) throw new Error("Unsupported dashboard action.");
+  const target = storage ? storagePath(ref, path) : `${gwBase(ref)}${path}`;
+  const res = await fetch(target, {
+    method, redirect: "error",
+    headers: { ...(storage ? {} : { apikey: key }), authorization: `Bearer ${storage ? S.token : key}`, ...(body !== undefined ? { "content-type": "application/json" } : {}), ...headers },
     body: rawBody ?? (body === undefined ? undefined : JSON.stringify(body)),
   });
   const text = await res.text();
+  check();
+  if (S.project?.ref !== ref) throw new Error("Project or session changed.");
   let data = text;
   try { data = text ? JSON.parse(text) : null; } catch { /* keep text */ }
   if (!res.ok) throw new Error(data?.message || data?.msg || data?.error || `${res.status} ${res.statusText}`);
@@ -209,7 +245,8 @@ function logout() {
   if (S.token && S.me?.member) fetch("/v1/auth/logout", { method: "POST", headers: { authorization: `Bearer ${S.token}` } }).catch(() => {});
   localStorage.removeItem("baas.token");
   sessionStorage.removeItem("baas.token");
-  S.token = S.me = S.project = S.keys = null;
+  resetDrafts();
+  S.token = S.me = S.project = S.keys = S.tables = null;
   go("");
 }
 
@@ -340,11 +377,20 @@ const mount = (node) => { clear($app); $app.append(node); };
 
 async function connectDialog(p) {
   const url = gwBase(p.ref);
+  const privileged = h("span", { class: "muted" }, "Requires the admin role");
+  if (["owner", "admin"].includes(S.me.role)) {
+    const load = h("button", { type: "button", class: "small", onclick: async () => {
+      load.disabled = true;
+      try { privileged.replaceChildren(...copyable(await serviceKey(p.ref), { secret: true })); }
+      catch (err) { toast(err.message, "bad"); load.disabled = false; }
+    } }, "Request service key");
+    privileged.replaceChildren(load);
+  }
   await dialog("Connect to this project", () => h("div", { class: "stack" },
     h("div", { class: "kv" },
       h("span", { class: "k" }, "Project URL"), ...copyable(url),
       h("span", { class: "k" }, "anon key"), ...copyable(S.keys.anon, { secret: true }),
-      h("span", { class: "k" }, "service_role key"), ...(S.keys.service_role ? copyable(S.keys.service_role, { secret: true }) : [h("span", { class: "muted" }, "Requires the admin role"), h("span")])),
+      h("span", { class: "k" }, "service_role key"), privileged, h("span")),
     h("h3", null, "Client"),
     h("pre", null, `import { createClient } from "baas/client";\nconst baas = createClient("${url}", "<anon key>");\nawait baas.from("todos").select("*");`),
     h("h3", null, "Environment"),
@@ -392,30 +438,29 @@ document.addEventListener("keydown", (e) => {
 });
 
 // ---------- login ----------
-function startSession(token, remember) {
+function startSession(token) {
+  resetDrafts();
   S.token = token;
-  S.me = null;
-  localStorage.removeItem("baas.token");
-  sessionStorage.removeItem("baas.token");
-  (remember ? localStorage : sessionStorage).setItem("baas.token", token);
+  S.me = S.project = S.keys = S.tables = null;
+  sessionStorage.setItem("baas.token", token);
 }
 
 function renderLogin() {
   const memberErr = h("div", { class: "notice bad", hidden: true, id: "member-error" });
   const email = h("input", { id: "login-email", name: "email", type: "email", autocomplete: "username", placeholder: "you@example.com", required: true });
   const password = h("input", { id: "login-password", name: "password", type: "password", autocomplete: "current-password", required: true });
-  const rememberMember = h("input", { type: "checkbox", id: "remember-member" });
+
   const memberForm = h("form", { class: "stack", id: "member-form" },
     h("h1", null, "Sign in"),
     h("label", { class: "field" }, "Email", email),
     h("label", { class: "field" }, "Password", password),
-    h("label", { class: "check" }, rememberMember, "Remember on this device"),
+
     memberErr,
     h("button", { class: "primary", type: "submit", id: "signin-member" }, "Sign in"));
   const forgot = h("button", { type: "button", class: "linkish", id: "forgot-password", hidden: true, onclick: () => forgotDialog(email.value) }, "Forgot password?");
   fetch("/v1/config").then((r) => r.json()).then((c) => { forgot.hidden = !c.member_email_reset; }).catch(() => {});
   memberForm.insertBefore(forgot, memberErr);
-  const finish = (data) => { startSession(data.token, rememberMember.checked); go("#/projects"); };
+  const finish = (data) => { startSession(data.token); go("#/projects"); };
   memberForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
@@ -454,12 +499,12 @@ function renderLogin() {
 
   const err = h("div", { class: "notice bad", hidden: true, id: "login-error" });
   const token = h("input", { id: "token", name: "token", type: "password", autocomplete: "off", placeholder: "baas_…", required: true });
-  const remember = h("input", { type: "checkbox", id: "remember" });
+
   const form = h("form", { class: "stack" },
     h("h3", null, "Or use an API token"),
     h("p", { class: "muted" }, "Tokens are for scripts and for organisations that have no member accounts yet. They are created with the bootstrap secret or by an owner."),
     h("label", { class: "field" }, "API token", token),
-    h("label", { class: "check" }, remember, "Remember on this device"),
+
     err,
     h("button", { type: "submit", id: "signin" }, "Sign in with token"));
   form.addEventListener("submit", async (e) => {
@@ -467,7 +512,9 @@ function renderLogin() {
     S.token = token.value.trim();
     try {
       S.me = await api("GET", "/v1/me");
-      (remember.checked ? localStorage : sessionStorage).setItem("baas.token", S.token);
+      resetDrafts();
+      S.project = S.keys = S.tables = null;
+      sessionStorage.setItem("baas.token", S.token);
       go("#/projects");
     } catch (ex) {
       S.token = null;
@@ -499,7 +546,7 @@ function renderInvite(token) {
       const res = await fetch("/v1/auth/accept-invite", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token, password: pw.value, name: name.value }) });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || `${res.status} ${res.statusText}`);
-      startSession(data.token, false);
+      startSession(data.token);
       go("#/projects");
     } catch (ex) {
       err.hidden = false;
@@ -541,7 +588,8 @@ function renderReset(token) {
       if (pw.value !== again.value) throw new Error("The passwords do not match.");
       const res = await fetch("/v1/auth/reset", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token, password: pw.value }) });
       if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `${res.status} ${res.statusText}`);
-      S.token = S.me = null;
+      resetDrafts();
+      S.token = S.me = S.project = S.keys = S.tables = null;
       localStorage.removeItem("baas.token"); sessionStorage.removeItem("baas.token");
       go("");
       toast("Password changed. Sign in with the new one.", "ok");
@@ -566,9 +614,21 @@ async function mfaDialog() {
     let started = null;
     try { started = await api("POST", "/v1/me/mfa/enroll"); } catch (ex) { toast(ex.message, "bad"); return; }
     let codes = null;
+    const uri = started.uri;
+    const canOpen = typeof uri === "string" && uri.startsWith("otpauth://totp/");
+    let qr = null;
+    if (canOpen) {
+      try { qr = enrollmentQr(uri); } catch { /* Manual setup remains available. */ }
+    }
     const ok = await dialog("Set up two-step verification", () => h("div", { class: "stack" },
-      h("p", { class: "muted" }, "In an authenticator app (1Password, Authy, Google Authenticator…), add an account with this key, then enter the 6-digit code it shows."),
-      h("div", { class: "kv", id: "mfa-secret" }, h("span", { class: "k" }, "Key"), ...copyable(started.secret), h("span", { class: "k" }, "Link"), ...copyable(started.uri)),
+      h("div", { id: "mfa-setup", class: qr ? "mfa-grid" : "" }, qr,
+        h("div", { class: "stack" },
+          h("p", null, qr ? "Scan this QR code with your authenticator app." : "Add this account to your authenticator app."),
+          canOpen && h("button", { id: "mfa-open", type: "button", onclick: () => location.assign(uri) }, "Open authenticator app"),
+          h("p", { class: "muted" }, "Return here and enter the 6-digit code from the app."))),
+      h("details", { id: "mfa-manual", open: !qr },
+        h("summary", null, "Enter setup key manually"),
+        h("div", { class: "kv", id: "mfa-secret" }, h("span", { class: "k" }, "Key"), ...copyable(started.secret))),
       h("label", { class: "field" }, "Code from the app", h("input", { name: "code", id: "mfa-code", autocomplete: "one-time-code", inputmode: "numeric", required: true, pattern: "[0-9]{6}", placeholder: "123456" }))), {
       confirmLabel: "Turn on",
       onSubmit: async (fd) => { codes = (await api("POST", "/v1/me/mfa/verify", { code: fd.get("code") })).recovery_codes; return true; },
@@ -781,8 +841,12 @@ const OLD_TABS = { backups: "database/backups" };
 async function renderProject(ref, tab, page) {
   if (OLD_TABS[tab]) { location.replace(`#/p/${ref}/${OLD_TABS[tab]}`); return; }
   if (!S.project || S.project.ref !== ref) {
-    S.project = await api("GET", `/v1/projects/${ref}`);
-    S.keys = await api("GET", `/v1/projects/${ref}/api-keys`);
+    resetDrafts();
+    S.project = S.keys = null;
+    const [project, keys] = await Promise.all([api("GET", `/v1/projects/${ref}`), api("GET", `/v1/projects/${ref}/api-keys`)]);
+    if (!location.hash.startsWith(`#/p/${ref}/`)) return;
+    S.project = project;
+    S.keys = keys;
     S.tables = null;
   }
   const p = S.project;
@@ -1126,9 +1190,9 @@ function resultTable(r) {
 }
 
 async function sql(body) {
-  const hist = JSON.parse(sessionStorage.getItem("baas.sql.history") || "[]");
-  const prefill = sessionStorage.getItem("baas.sql.prefill");
-  sessionStorage.removeItem("baas.sql.prefill");
+  const pageDrafts = drafts, hist = pageDrafts.history;
+  const prefill = pageDrafts.sql || null;
+  pageDrafts.sql = "";
   const editor = h("textarea", { class: "code editor", id: "sql-input", spellcheck: "false", placeholder: "select now();" }, prefill ?? (hist[0] || ""));
   const out = h("div", { class: "stack", id: "sql-output" });
   const run = async () => {
@@ -1139,7 +1203,7 @@ async function sql(body) {
     try {
       const results = await sqlRun(q);
       S.tables = null;
-      sessionStorage.setItem("baas.sql.history", JSON.stringify([q, ...hist.filter((x) => x !== q)].slice(0, 20)));
+      pageDrafts.history = [q, ...pageDrafts.history.filter((x) => x !== q)].slice(0, 20);
       out.replaceChildren(h("p", { class: "muted" }, `Finished in ${Math.round(performance.now() - t0)} ms`), ...results.map(resultTable));
     } catch (ex) {
       out.replaceChildren(h("div", { class: "notice bad", id: "sql-error" }, ex.message));
@@ -1278,16 +1342,17 @@ async function ai(body, p) {
       !isOwner && !st.allowBypassRls && h("p", { class: "muted" }, "Only a project owner can turn this on.")));
   const input = h("textarea", { id: "ai-input", rows: 2, placeholder: "e.g. Which customers spent the most this month?", maxlength: 2000 });
   const send = h("button", { class: "primary", id: "ai-send" }, "Ask");
-  const aiPrefill = sessionStorage.getItem("baas.ai.prefill");
-  if (aiPrefill) { input.value = aiPrefill; sessionStorage.removeItem("baas.ai.prefill"); }
+  const aiPrefill = drafts.ai;
+  if (aiPrefill) { input.value = aiPrefill; drafts.ai = ""; }
   const counter = h("span", { class: "muted", id: "ai-quota" }, `${st.questionsToday} of ${st.questionsPerDay} questions used today · ${st.model}`);
   const draw = () => { clear(list); if (!AI.entries.length) list.append(h("p", { class: "muted" }, "Ask about your tables. Try “How many rows are in each table?”")); AI.entries.forEach((e) => list.append(entryView(e))); list.scrollTop = list.scrollHeight; };
   const submit = async () => {
     const q = input.value.trim();
     if (!q || send.disabled) return;
     const history = [];
-    for (const e of AI.entries.slice(-5)) if (e.result) { history.push({ role: "user", content: e.question }, { role: "assistant", content: e.result.answer }); }
-    const entry = { question: q, pending: true };
+    const identity = JSON.stringify([AI.as.type, AI.as.userId ?? null]);
+    for (const e of AI.entries.slice(-5)) if (e.result && e.identity === identity) { history.push({ role: "user", content: e.question }, { role: "assistant", content: e.result.answer }); }
+    const entry = { question: q, pending: true, identity };
     AI.entries.push(entry);
     input.value = "";
     send.disabled = true;
@@ -1322,7 +1387,7 @@ async function catalog(query) {
   const [r] = await sqlRun(query);
   return r.rows.map((row) => Object.fromEntries(r.fields.map((f, i) => [f, row[i]])));
 }
-function openInSql(text) { sessionStorage.setItem("baas.sql.prefill", text); location.hash = `#/p/${S.project.ref}/sql`; }
+function openInSql(text) { drafts.sql = text; location.hash = `#/p/${S.project.ref}/sql`; }
 const ROLE_NOTES = {
   anon: "Requests with only the anon key", authenticated: "Requests carrying a signed-in user's token", service_role: "The service key; bypasses row-level security",
   baas_ai_reader: "Ask AI in “everyone” mode; can read public tables, ignoring row-level security",
@@ -1873,7 +1938,7 @@ const DB_PAGES = {
     docs: "https://www.postgresql.org/docs/current/sql-createfunction.html",
     toolbarAction: (reload, ctx) => h("span", { class: "row" },
       h("button", { class: "primary", id: "new-function", onclick: () => functionSheet(null, reload, ctx) }, icon("plus", 15), " New function"),
-      h("button", { class: "iconbtn", id: "fn-ai", title: "Describe the function to the AI assistant", "aria-label": "Create with AI", onclick: () => { sessionStorage.setItem("baas.ai.prefill", `Create a new function for the schema ${ctx.state.schema} that does `); location.hash = `#/p/${S.project.ref}/ai`; } }, icon("sparkles", 15))),
+      h("button", { class: "iconbtn", id: "fn-ai", title: "Describe the function to the AI assistant", "aria-label": "Create with AI", onclick: () => { drafts.ai = `Create a new function for the schema ${ctx.state.schema} that does `; location.hash = `#/p/${S.project.ref}/ai`; } }, icon("sparkles", 15))),
     filters: [
       { id: "return", label: "Return Type", values: (rows) => [...new Set(rows.map((r) => r.return_type).filter(Boolean))].sort(), test: (r, v) => r.return_type === v },
       { id: "security", label: "Security", values: () => ["Definer", "Invoker"], test: (r, v) => (r.security_definer ? "Definer" : "Invoker") === v },
@@ -2683,7 +2748,8 @@ async function authEmail(body, p, cfg, canEdit) {
   body.append(h("div", { class: "stack" }, h("div", { class: "page-head" }, h("h1", null, "Email")),
     cfg.email_delivery
       ? h("div", { class: "notice", id: "mail-on" }, "Email delivery is set up on this server.")
-      : h("div", { class: "notice warn", id: "mail-off" }, "This server has no email delivery, so confirmation, password reset and magic-link emails are switched off and new users are confirmed automatically. The server's operator turns it on by setting SMTP_URL."),
+      : h("div", { class: "notice warn", id: "mail-off" }, "Email delivery is unavailable. Password reset and magic links require SMTP. ",
+          s.email_confirm === true ? "Email sign-ups and address changes are blocked until the operator restores delivery." : "This project automatically confirms new email sign-ups."),
     needAdmin(canEdit),
     h("div", { class: "card stack" }, h("h3", null, "Sign-up"),
       h("label", { class: "check" }, confirm, "Require people to confirm their email address before they can sign in"),
@@ -2787,10 +2853,16 @@ async function renderObjects(main, body) {
           h("td", null, isFolder ? "—" : fmtBytes(o.metadata?.size)), h("td", null, isFolder ? "" : o.metadata?.mimetype || ""), h("td", null, fmtDate(o.updated_at)),
           h("td", { class: "row" }, !isFolder && [
             h("button", { class: "small", "data-action": "download", onclick: async () => {
-              const res = await fetch(`${gwBase(S.project.ref)}/storage/v1/object/authenticated/${encodeURIComponent(bucket)}/${full.split("/").map(encodeURIComponent).join("/")}`, { headers: { apikey: S.keys.service_role, authorization: `Bearer ${S.keys.service_role}` } });
+              const ref = S.project.ref;
+              const check = responseGuard(S, () => drafts);
+              const path = storagePath(ref, `/storage/v1/object/authenticated/${encodeURIComponent(bucket)}/${full.split("/").map(encodeURIComponent).join("/")}`);
+              const res = await fetch(path, { headers: { authorization: `Bearer ${S.token}` }, redirect: "error" });
               if (!res.ok) return toast("Download failed", "bad");
-              const a = h("a", { href: URL.createObjectURL(await res.blob()), download: o.name });
+              const blob = await res.blob();
+              check();
+              const a = h("a", { href: URL.createObjectURL(blob), download: o.name });
               document.body.append(a); a.click(); a.remove();
+              setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
             } }, "Download"),
             h("button", { class: "small", onclick: async () => {
               const { data } = await gw(`/storage/v1/object/sign/${encodeURIComponent(bucket)}/${full.split("/").map(encodeURIComponent).join("/")}`, { method: "POST", body: { expiresIn: 3600 } });
@@ -2866,20 +2938,45 @@ async function realtime(body) {
   const status = h("span", { class: "muted", id: "rt-status" }, "not listening");
   const feed = h("div", { class: "events stack", id: "rt-events" });
   const stop = () => { RT?.close(); RT = null; status.textContent = "not listening"; };
-  const start = () => {
+  const start = async () => {
     stop();
-    if (!select.value) return;
-    const g = S.config.gateway;
-    const ws = new WebSocket(`${g.scheme === "https" ? "wss" : "ws"}://${S.project.ref}.${g.domain}${g.port ? `:${g.port}` : ""}/realtime/v1/websocket?apikey=${encodeURIComponent(S.keys.service_role)}`);
-    RT = ws;
-    ws.onopen = () => ws.send(JSON.stringify({ type: "subscribe", ref: "inspector", table: select.value, event: "*" }));
-    ws.onmessage = (e) => {
-      const m = JSON.parse(e.data);
-      if (m.type === "subscribed") status.textContent = `listening to ${select.value}`;
-      if (m.type === "error") status.textContent = `error: ${m.message}`;
-      if (m.type === "change") { feed.prepend(h("pre", { class: "event" }, `${m.event} ${m.table}\n${JSON.stringify(m.new ?? m.old, null, 2)}`)); while (feed.children.length > 100) feed.lastChild.remove(); }
-    };
-    ws.onclose = () => { if (RT === ws) status.textContent = "disconnected"; };
+    const table = select.value;
+    if (!/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(table)) return;
+    const controller = new AbortController();
+    const current = RT = { close: () => controller.abort() };
+    const check = responseGuard(S, () => drafts);
+    status.textContent = "connecting";
+    try {
+      const res = await fetch(`/v1/projects/${S.project.ref}/inspect/${table}`, {
+        headers: { authorization: `Bearer ${S.token}` }, signal: controller.signal, redirect: "error",
+      });
+      if (!res.ok || !res.body) throw new Error("Cannot open inspector");
+      const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+      let pending = "";
+      while (RT === current) {
+        const { value, done } = await reader.read();
+        if (RT !== current || done) break;
+        check();
+        const lines = (pending + value).split("\n");
+        pending = lines.pop();
+        for (const line of lines) {
+          if (!line) continue;
+          const m = JSON.parse(line);
+          if (m.type === "subscribed") status.textContent = `listening to ${table}`;
+          if (m.type === "error") throw new Error(m.message);
+          if (m.type === "change") {
+            feed.prepend(h("pre", { class: "event" }, `${m.event} ${m.table}\n${JSON.stringify(m.new ?? m.old, null, 2)}`));
+            while (feed.children.length > 100) feed.lastChild.remove();
+          }
+        }
+      }
+      if (RT === current) status.textContent = "disconnected";
+    } catch (err) {
+      if (RT === current) status.textContent = `error: ${err.message}`;
+    } finally {
+      controller.abort();
+      if (RT === current) RT = null;
+    }
   };
   clear(body);
   body.append(h("div", { class: "stack" }, h("h2", null, "Realtime inspector"),
@@ -2916,8 +3013,7 @@ function pitrCard(p, s, onDone) {
   if (!s.plan_allows) card.append(h("div", { class: "notice", id: "pitr-plan" }, "This project's plan does not include point-in-time recovery."));
   if (s.archiver?.failed_count) card.append(h("div", { class: "notice bad" }, `The server failed to archive WAL ${s.archiver.failed_count} time(s); the last failure was ${fmtDate(s.archiver.last_failed_time)}. Recent moments may not be restorable.`));
   if (!s.window) {
-    card.append(h("p", { class: "muted", id: "pitr-state", "data-state": "no-base" }, "Archiving is on, but there is no base backup yet, so there is nothing to restore from."),
-      owner && h("button", { id: "pitr-base", onclick: async (e) => { e.target.disabled = true; try { await api("POST", `/v1/projects/${p.ref}/pitr/base-backup`); toast("Base backup taken", "ok"); } catch (ex) { toast(ex.message, "bad"); } onDone(); } }, "Take a base backup now"));
+    card.append(h("p", { class: "muted", id: "pitr-state", "data-state": "no-base" }, "Archiving is on. Recovery becomes available after the first cluster base backup. Wait for the next scheduled backup or contact the platform operator."));
     return card;
   }
   const local = (d) => { const x = new Date(d); x.setMinutes(x.getMinutes() - x.getTimezoneOffset()); return x.toISOString().slice(0, 16); };
@@ -2957,24 +3053,51 @@ async function backups(body, p) {
 }
 
 // ---------- settings ----------
+function functionEnvironment(p, settings) {
+  const title = h("h3", null, "Function environment");
+  if (!["admin", "owner"].includes(S.me.role))
+    return h("div", { class: "card stack" }, title, h("p", { class: "muted" }, "Only administrators and owners can manage function variables."));
+  const names = h("div", { class: "stack", id: "env-names" });
+  const name = h("input", { id: "set-env", "aria-label": "Variable name", placeholder: "VARIABLE_NAME", autocomplete: "off", spellcheck: "false", maxlength: 64 });
+  const value = h("input", { id: "set-env-value", "aria-label": "New value", type: "password", placeholder: "New value", autocomplete: "new-password", maxlength: 4096 });
+  const save = h("button", { class: "primary", id: "save-settings", onclick: async () => {
+    const key = name.value.trim();
+    if (!/^[A-Z_][A-Z0-9_]{0,63}$/.test(key)) return toast("Use uppercase letters, digits and underscores. Start with a letter or underscore.", "bad");
+    if (!value.value && !(await confirmBox("Save an empty value?", `This will set ${key} to an empty string.`, { confirmLabel: "Save empty value" }))) return;
+    await change(key, value.value);
+  } }, "Save variable");
+  async function change(key, next) {
+    if (save.disabled) return;
+    save.disabled = true;
+    try {
+      const updated = await api("PATCH", `/v1/projects/${p.ref}/settings`, { function_env_patch: { [key]: next } });
+      if (next !== null) { name.value = ""; value.value = ""; }
+      renderNames(updated.function_env_keys || []);
+      toast(next === null ? "Variable removed" : "Settings saved", "ok");
+    } catch (ex) { toast(ex.message, "bad"); }
+    finally { save.disabled = false; }
+  }
+  function renderNames(keys) {
+    names.replaceChildren(...keys.map((key) => h("div", { class: "row between" },
+      h("code", null, key), h("button", { class: "small", onclick: async () => {
+        if (await confirmBox("Remove variable?", `Functions will no longer receive ${key}.`, { confirmLabel: "Remove" }))
+          await change(key, null);
+      } }, "Remove"))));
+  }
+  renderNames(settings.function_env_keys || []);
+  return h("div", { class: "card stack" }, title,
+    h("p", { class: "muted" }, "Functions receive these variables at runtime. Saved values stay hidden. Enter an existing name to replace its value."),
+    names, h("div", { class: "row" }, name, value, save));
+}
+
 async function settings(body, p) {
   const s = await api("GET", `/v1/projects/${p.ref}/settings`);
   const plans = await api("GET", "/v1/plans");
   const owner = S.me.role === "owner";
-  const envText = Object.entries(s.function_env || {}).map(([k, v]) => `${k}=${v}`).join("\n");
-  const env = h("textarea", { id: "set-env", class: "code", rows: 4, placeholder: "STRIPE_KEY=…" }, envText);
   clear(body);
   body.append(h("div", { class: "stack" },
-    h("div", { class: "card stack" }, h("h3", null, "Function environment"), env, h("p", { class: "muted" }, "One KEY=value per line. Available to functions as environment variables."),
-      h("p", { class: "muted" }, "Sign-in settings, such as token lifetime and sign-ups, are under ", h("a", { href: `#/p/${p.ref}/auth/sessions` }, "Authentication"), "."),
-      h("div", { class: "row" }, h("button", { class: "primary", id: "save-settings", onclick: async () => {
-        try {
-          const fe = {};
-          for (const line of env.value.split("\n").map((x) => x.trim()).filter(Boolean)) { const i = line.indexOf("="); if (i < 1) throw new Error(`Invalid line: ${line}`); fe[line.slice(0, i)] = line.slice(i + 1); }
-          await api("PATCH", `/v1/projects/${p.ref}/settings`, { function_env: fe });
-          toast("Settings saved", "ok");
-        } catch (ex) { toast(ex.message, "bad"); }
-      } }, "Save"))),
+    functionEnvironment(p, s),
+    h("p", { class: "muted" }, "Sign-in settings, such as token lifetime and sign-ups, are under ", h("a", { href: `#/p/${p.ref}/auth/sessions` }, "Authentication"), "."),
     h("div", { class: "card stack" }, h("h3", null, "Placement"),
       h("p", { id: "placement", class: "muted" }, "Database cluster: ", h("strong", null, p.cluster || "main"), ". Moving a project to another cluster is an operator action (baas admin move).")),
     h("div", { class: "card stack" }, h("h3", null, "Plan"),
@@ -2992,12 +3115,16 @@ async function settings(body, p) {
 // ---------- router ----------
 async function route() {
   if (RT) { RT.close(); RT = null; }
+  if (S.project && !location.hash.startsWith(`#/p/${S.project.ref}/`)) {
+    resetDrafts();
+    S.project = S.keys = S.tables = null;
+  }
   const inv = /^#\/invite\/(baasinv_[A-Za-z0-9_-]+)$/.exec(location.hash);
   if (inv) return renderInvite(inv[1]);
   const rst = /^#\/reset\/(baasrst_[A-Za-z0-9_-]+)$/.exec(location.hash);
   if (rst) return renderReset(rst[1]);
   if (!S.token) {
-    S.token = localStorage.getItem("baas.token") || sessionStorage.getItem("baas.token");
+    S.token = sessionStorage.getItem("baas.token");
     if (S.token) { try { S.me = await api("GET", "/v1/me"); } catch { S.token = null; } }
   }
   if (!S.token) return renderLogin();

@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS auth.one_time_tokens (
   used_at timestamptz
 );
 ALTER TABLE auth.one_time_tokens ADD COLUMN IF NOT EXISTS code_hash text;
+ALTER TABLE auth.one_time_tokens ADD COLUMN IF NOT EXISTS recipient text;
 ALTER TABLE auth.one_time_tokens ADD COLUMN IF NOT EXISTS attempts int NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS one_time_tokens_user ON auth.one_time_tokens (user_id, token_type);
 ALTER TABLE auth.users ADD COLUMN IF NOT EXISTS phone text;
@@ -280,6 +281,8 @@ export async function provisionProject(adminUrl: string, ref?: string): Promise<
                      CREATE SCHEMA IF NOT EXISTS realtime; CREATE SCHEMA IF NOT EXISTS extensions`);
       await c.query(`CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions`);
       await c.query(PROJECT_SCHEMA_SQL);
+      // This default is local to the new project database. Publish functions deliberately.
+      await c.query("ALTER DEFAULT PRIVILEGES FOR ROLE service_role REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC");
     });
   } catch (err) {
     await dropProject(adminUrl, ref).catch(() => {});

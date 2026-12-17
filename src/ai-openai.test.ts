@@ -143,7 +143,7 @@ describe("Ask AI over an OpenAI-style provider", { skip: !ADMIN && "set BAAS_TES
     assert.equal((await t.api("POST", `/v1/projects/${p.ref}/ai/enable`, { token: owner })).status, 200);
     srv.replies.push({ body: toolCall("call_9", "select count(*)::int as n from public.items") });
     srv.replies.push({ body: { choices: [{ message: { content: "There are 3 items." }, finish_reason: "stop" }], usage: { prompt_tokens: 80, completion_tokens: 8 } } });
-    const r = await t.api("POST", `/v1/projects/${p.ref}/ai/ask`, { token: owner, body: { question: "how many items?" } });
+    const r = await t.api("POST", `/v1/projects/${p.ref}/ai/ask`, { token: owner, body: { question: "how many items?", as: { type: "service" } } });
     assert.equal(r.status, 200, r.text);
     assert.equal(r.json.answer, "There are 3 items.");
     assert.equal(r.json.steps[0].tool, "run_query");

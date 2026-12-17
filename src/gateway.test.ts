@@ -28,7 +28,13 @@ describe("data plane: rest + auth", { skip: !ADMIN && "set BAAS_TEST_PG_URL" }, 
         GRANT SELECT, INSERT, UPDATE, DELETE ON public.notes, public.todos TO authenticated, service_role;
         GRANT USAGE ON SEQUENCE public.todos_id_seq TO authenticated, service_role;
         CREATE FUNCTION public.add(a int, b int) RETURNS int LANGUAGE sql AS 'SELECT a + b';
-        CREATE FUNCTION public.notes_like(pat text) RETURNS SETOF public.notes LANGUAGE sql AS 'SELECT * FROM public.notes WHERE body LIKE pat';`);
+        CREATE FUNCTION public.notes_like(pat text) RETURNS SETOF public.notes LANGUAGE sql AS 'SELECT * FROM public.notes WHERE body LIKE pat';
+        GRANT EXECUTE ON FUNCTION public.add(int, int), public.notes_like(text) TO anon;
+        CREATE FUNCTION public.unpublished() RETURNS int LANGUAGE sql AS 'SELECT 1';
+        GRANT EXECUTE ON FUNCTION public.unpublished() TO PUBLIC;
+        CREATE FUNCTION public.mixed() RETURNS int LANGUAGE sql AS 'SELECT 1';
+        CREATE FUNCTION public.mixed(n int) RETURNS int LANGUAGE sql AS 'SELECT n';
+        GRANT EXECUTE ON FUNCTION public.mixed() TO anon;`);
     }
   });
   after(() => h?.close());
@@ -166,6 +172,9 @@ describe("data plane: rest + auth", { skip: !ADMIN && "set BAAS_TEST_PG_URL" }, 
     });
 
     it("calls functions through rpc", async () => {
+      for (const name of ["unpublished", "mixed"]) {
+        assert.equal((await h.call(a, "POST", `/rest/v1/rpc/${name}`, { key: a.anon, body: {} })).status, 404);
+      }
       assert.equal((await h.call(a, "POST", "/rest/v1/rpc/add", { key: a.anon, body: { a: 2, b: 3 } })).json, 5);
       assert.deepEqual((await h.call(a, "POST", "/rest/v1/rpc/notes_like", { key: a.anon, body: { pat: "%lph%" } })).json, [{ id: 1, body: "alpha" }]);
       assert.equal((await h.call(a, "GET", "/rest/v1/rpc/add?a=4&b=5", { key: a.anon })).json, 9);
@@ -213,9 +222,37 @@ describe("data plane: rest + auth", { skip: !ADMIN && "set BAAS_TEST_PG_URL" }, 
       assert.equal((await h.call(a, "POST", "/auth/v1/token?grant_type=refresh_token", { key: a.anon, body: { refresh_token: r1.json.refresh_token } })).status, 400);
     });
 
+    it("limits refresh inactivity and total lifetime across rotations", async () => {
+      const rotate = (s: { refresh_token: string }) =>
+        h.call(a, "POST", "/auth/v1/token?grant_type=refresh_token", { key: a.anon, body: { refresh_token: s.refresh_token } });
+      const idle = await signup(a, "idle@example.com");
+      await h.sql(a, "UPDATE auth.refresh_tokens SET created_at = now() - interval '8 days' WHERE user_id = $1", [idle.user.id]);
+      assert.equal((await h.call(a, "GET", "/auth/v1/user", { key: a.anon, token: idle.access_token })).status, 401);
+      assert.equal((await rotate(idle)).status, 400);
+
+      const first = await signup(a, "absolute@example.com");
+      const next = await rotate(first);
+      assert.equal(next.status, 200);
+      await h.sql(a, "UPDATE auth.refresh_tokens SET created_at = now() - interval '31 days' WHERE user_id = $1 AND revoked", [first.user.id]);
+      assert.equal((await h.call(a, "GET", "/auth/v1/user", { key: a.anon, token: next.json.access_token })).status, 401);
+      assert.equal((await rotate(next.json)).status, 400);
+    });
+
+    it("serializes concurrent rotations and commits session revocation on reuse", async () => {
+      const s = await signup(a, "simultaneous@example.com");
+      const rotate = () => h.call(a, "POST", "/auth/v1/token?grant_type=refresh_token", { key: a.anon, body: { refresh_token: s.refresh_token } });
+      const results = await Promise.all([rotate(), rotate()]);
+      assert.deepEqual(results.map((r) => r.status).sort(), [200, 400]);
+      const issued = results.find((r) => r.status === 200)!.json;
+      assert.equal((await h.call(a, "GET", "/auth/v1/user", { key: a.anon, token: issued.access_token })).status, 401);
+      const [row] = await h.sql(a, "SELECT count(*)::int AS n FROM auth.refresh_tokens WHERE user_id = $1 AND NOT revoked", [s.user.id]);
+      assert.equal(row.n, 0);
+    });
+
     it("logs out by revoking the session", async () => {
       const s = await signup(a, "out@example.com");
       assert.equal((await h.call(a, "POST", "/auth/v1/logout", { key: a.anon, token: s.access_token })).status, 204);
+      assert.equal((await h.call(a, "GET", "/rest/v1/notes", { key: a.anon, token: s.access_token })).status, 401);
       assert.equal((await h.call(a, "POST", "/auth/v1/token?grant_type=refresh_token", { key: a.anon, body: { refresh_token: s.refresh_token } })).status, 400);
     });
 
@@ -236,7 +273,18 @@ describe("data plane: rest + auth", { skip: !ADMIN && "set BAAS_TEST_PG_URL" }, 
     it("bans users and refuses their login", async () => {
       const s = await signup(a, "ban@example.com");
       await h.call(a, "PUT", `/auth/v1/admin/users/${s.user.id}`, { key: a.service, body: { ban_duration: "24h" } });
+      assert.equal((await h.call(a, "GET", "/rest/v1/notes", { key: a.anon, token: s.access_token })).status, 401);
       assert.equal((await h.call(a, "POST", "/auth/v1/token?grant_type=password", { key: a.anon, body: { email: "ban@example.com", password: "secret123" } })).status, 400);
+      assert.equal((await h.call(a, "POST", "/auth/v1/token?grant_type=refresh_token", { key: a.anon, body: { refresh_token: s.refresh_token } })).status, 400);
+    });
+
+    it("keeps old sessions revoked when an administrator restores access", async () => {
+      const s = await signup(a, "restored@example.com");
+      for (const ban_duration of ["24h", "none"]) {
+        const response = await h.call(a, "PUT", `/auth/v1/admin/users/${s.user.id}`, { key: a.service, body: { ban_duration } });
+        assert.equal(response.status, 200);
+      }
+      assert.equal((await h.call(a, "GET", "/auth/v1/user", { key: a.anon, token: s.access_token })).status, 401);
       assert.equal((await h.call(a, "POST", "/auth/v1/token?grant_type=refresh_token", { key: a.anon, body: { refresh_token: s.refresh_token } })).status, 400);
     });
 

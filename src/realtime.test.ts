@@ -72,7 +72,7 @@ describe("realtime", { skip: !ADMIN && "set BAAS_TEST_PG_URL" }, () => {
   let b: TestProject;
   let port: number;
   const clients: Client[] = [];
-  let u1: any, u2: any;
+  let u1: any, u2: any, signedOut: any;
 
   const open = async (p: TestProject, key: string, o: { token?: string } = {}) => {
     const c = await Client.open(port, p, key, o);
@@ -98,6 +98,7 @@ describe("realtime", { skip: !ADMIN && "set BAAS_TEST_PG_URL" }, () => {
     const su = async (email: string) => (await h.call(a, "POST", "/auth/v1/signup", { key: a.anon, body: { email, password: "secret123" } })).json;
     u1 = await su("r1@example.com");
     u2 = await su("r2@example.com");
+    signedOut = await su("closed@example.com");
   });
   after(async () => {
     clients.forEach((c) => c.ws.terminate());
@@ -247,6 +248,17 @@ describe("realtime", { skip: !ADMIN && "set BAAS_TEST_PG_URL" }, () => {
     big.ws.send(JSON.stringify({ type: "subscribe", ref: "x".repeat(20000) }));
     await big.waitFor(() => big.closed !== undefined, 2000).catch(() => {});
     assert.ok(big.closed, "oversized frames close the socket");
+  });
+
+  it("closes a signed-out user's socket and rejects the old identity", async () => {
+    const token = signedOut.access_token;
+    const c = await open(a, a.anon, { token });
+    await c.waitFor((m) => m.type === "access_token_ok");
+    assert.equal((await h.call(a, "POST", "/auth/v1/logout", { key: a.anon, token })).status, 204);
+    await c.waitFor(() => c.closed !== undefined, 4000);
+    assert.equal(c.closed!.code, 4001);
+    const retry = await open(a, a.anon, { token });
+    await retry.waitFor((m) => m.type === "error" && m.message === "invalid access token");
   });
 
   it("closes sockets whose token expires or whose project is paused", async () => {

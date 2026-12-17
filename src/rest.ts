@@ -134,19 +134,15 @@ function nonNegInt(v: string | undefined, name: string): number | undefined {
 export function mapPgError(err: unknown, role: string): RestError {
   if (err instanceof RestError) return err;
   if (err instanceof HttpError) return new RestError(err.status, "PGRST000", err.message);
-  const e = err as { code?: string; message?: string; detail?: string; hint?: string };
-  const code = e.code ?? "";
-  const details = e.detail ?? null;
-  const hint = e.hint ?? null;
-  const msg = e.message ?? "error";
-  if (code === "42P01" || code === "42883") return new RestError(404, code, msg, details, hint);
-  if (code === "42501") return new RestError(role === "anon" ? 401 : 403, code, msg, details, hint);
-  if (code === "23505" || code === "23503") return new RestError(409, code, msg, details, hint);
-  if (code === "57014") return new RestError(408, code, "canceling statement due to timeout");
-  if (code === "53300") return new RestError(503, code, "too many connections for this project");
-  if (code === "25006") return new RestError(405, code, msg);
-  if (/^(22|23|42|21)/.test(code)) return new RestError(400, code, msg, details, hint);
-  if (/^(P0001)$/.test(code)) return new RestError(400, code, msg, details, hint);
+  const code = (err as { code?: string })?.code ?? "";
+  if (code === "42P01" || code === "42883") return new RestError(404, code, "Resource unavailable");
+  if (code === "42501") return new RestError(role === "anon" ? 401 : 403, code, "Permission denied");
+  if (code === "23505" || code === "23503") return new RestError(409, code, "Data conflict");
+  if (code === "57014") return new RestError(408, code, "Query timeout");
+  if (code === "53300") return new RestError(503, code, "Project busy");
+  if (code === "25006") return new RestError(405, code, "Read-only operation");
+  if (/^(22|23|42|21)[0-9A-Z]{3}$/.test(code) || code === "P0001")
+    return new RestError(400, code, "Invalid database request");
   return new RestError(500, "PGRST000", "internal error");
 }
 
@@ -275,6 +271,12 @@ async function run(pm: PoolManager, req: RestRequest): Promise<RestResponse> {
 
   const returning = pf.return === "representation";
   const wrap = (cte: string) => (returning ? `WITH _w AS (${cte} RETURNING ${qt}.*) ${AGG("SELECT * FROM _w")}` : `WITH _w AS (${cte} RETURNING 1) SELECT '[]'::text AS body, count(*)::int AS n FROM _w`);
+  const write = (cte: string) => pm.withRole(req.ref, ctx, async (c) => {
+    const out = (await c.query<{ body: string; n: number }>(wrap(cte), params)).rows[0]!;
+    if (wantsObject && out.n !== 1)
+      throw new RestError(406, "PGRST116", "JSON object requested, multiple (or no) rows returned");
+    return out;
+  });
 
   if (req.method === "POST") {
     const body = jsonBody(req.body);
@@ -298,9 +300,8 @@ async function run(pm: PoolManager, req: RestRequest): Promise<RestResponse> {
       }
     }
     const cte = `INSERT INTO ${qt} (${qcols.join(", ")}) SELECT ${qcols.join(", ")} FROM json_populate_recordset(null::${qt}, $1::json)${conflict}`;
-    const out = await pm.withRole(req.ref, ctx, async (c) => (await c.query<{ body: string; n: number }>(wrap(cte), params)).rows[0]!);
+    const out = await write(cte);
     if (wantsObject && returning) {
-      if (out.n !== 1) throw new RestError(406, "PGRST116", "JSON object requested, multiple (or no) rows returned");
       return { status: 201, headers: json, body: JSON.stringify((JSON.parse(out.body) as unknown[])[0]) };
     }
     return returning ? { status: 201, headers: json, body: out.body } : { status: 201, headers: {}, body: "" };
@@ -323,10 +324,9 @@ async function run(pm: PoolManager, req: RestRequest): Promise<RestResponse> {
       if (!conds.length) throw bad("unfiltered DELETE is not allowed; add a filter", "PGRST106");
       cte = `DELETE FROM ${qt} WHERE ${conds.join(" AND ")}`;
     }
-    const out = await pm.withRole(req.ref, ctx, async (c) => (await c.query<{ body: string; n: number }>(wrap(cte), params)).rows[0]!);
+    const out = await write(cte);
     if (returning) {
       if (wantsObject) {
-        if (out.n !== 1) throw new RestError(406, "PGRST116", "JSON object requested, multiple (or no) rows returned");
         return { status: 200, headers: json, body: JSON.stringify((JSON.parse(out.body) as unknown[])[0]) };
       }
       return { status: 200, headers: json, body: out.body };
@@ -353,7 +353,23 @@ async function rpc(pm: PoolManager, req: RestRequest, fn: string, wantsObject: b
     return `${ident(k, "argument")} := $${params.length}`;
   });
   const sql = `SELECT coalesce(json_agg(_t), '[]'::json)::text AS body, count(*)::int AS n FROM (SELECT * FROM ${qf}(${named.join(", ")})) _t`;
-  const out = await pm.withRole(req.ref, { role: req.role, claims: req.claims, readOnly: req.method === "GET" }, async (c) => (await c.query<{ body: string; n: number }>(sql, params)).rows[0]!);
+  const out = await pm.withRole(req.ref, { role: req.role, claims: req.claims, readOnly: req.method === "GET" }, async (c) => {
+    if (req.role !== "service_role") {
+      // PostgreSQL may resolve a different overload based on argument types and defaults.
+      // Publish a name only when every overload explicitly grants EXECUTE to the caller.
+      const allowed = await c.query<{ ok: boolean | null }>(`
+        SELECT bool_and(p.prokind = 'f' AND EXISTS (
+          SELECT 1 FROM pg_catalog.aclexplode(p.proacl) a
+          WHERE a.grantee = current_user::pg_catalog.regrole AND a.privilege_type = 'EXECUTE'
+        )) AS ok
+        FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = 'public' AND p.proname::text = $1`, [fn]);
+      if (!allowed.rows[0]?.ok) throw new RestError(404, "PGRST202", "function unavailable");
+    }
+    const result = (await c.query<{ body: string; n: number }>(sql, params)).rows[0]!;
+    if (wantsObject && result.n !== 1) throw new RestError(406, "PGRST116", "Expected exactly one row");
+    return result;
+  });
   const rows = JSON.parse(out.body) as Array<Record<string, unknown>>;
   const first = rows[0];
   // A scalar function returns its value directly, as PostgREST does.

@@ -53,9 +53,11 @@ services:
       BAAS_AI_FALLBACKS: ${BAAS_AI_FALLBACKS:-on}
       GATEWAY_PORT: "8081"
       PORT: "8080"
+    # Bind plain HTTP to loopback. For a separate TLS proxy, set BAAS_API_BIND
+    # and/or BAAS_GATEWAY_BIND to the private host IP reachable by that proxy.
     ports:
-      - "8080:8080"   # management API and dashboard
-      - "8081:8081"   # data plane: <ref>.localhost:8081
+      - "${BAAS_API_BIND:-127.0.0.1}:8080:8080"       # management API and dashboard
+      - "${BAAS_GATEWAY_BIND:-127.0.0.1}:8081:8081"   # data plane: <ref>.localhost:8081
     volumes:
       - storage:/data/storage
       - backups:/data/backups

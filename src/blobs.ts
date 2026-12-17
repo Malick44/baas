@@ -1,5 +1,5 @@
 /** Where object bytes live. Metadata is always in the project's database; this is only the bytes, under keys like <ref>/ab/<uuid>. */
-import { createReadStream, createWriteStream } from "node:fs";
+import { createWriteStream } from "node:fs";
 import { copyFile, mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -31,7 +31,7 @@ async function streamToFile(blob: { stream: Readable } | null, path: string): Pr
   if (!blob) return false;
   await mkdir(dirname(path), { recursive: true });
   try {
-    await pipeline(blob.stream, createWriteStream(path));
+    await pipeline(blob.stream, createWriteStream(path, { mode: 0o600 }));
   } catch (e) {
     await rm(path, { force: true });
     throw e;
@@ -69,7 +69,7 @@ export class DiskStore implements BlobStore {
     await mkdir(dirname(final), { recursive: true });
     const tmp = `${final}.${randomUUID()}.tmp`;
     try {
-      await writeFile(tmp, data);
+      await writeFile(tmp, data, { mode: 0o600, flag: "wx" });
       await rename(tmp, final);
     } catch (e) {
       await rm(tmp, { force: true });
@@ -77,14 +77,16 @@ export class DiskStore implements BlobStore {
     }
   }
 
-  /** Moves the file in (so a large dump is not copied twice) when it is on the same filesystem, else copies it. The source is consumed either way. */
+  /** Move on the same filesystem. After a cross-device copy the caller still owns the source. */
   async putFile(key: string, path: string): Promise<void> {
     const final = this.path(key);
     await mkdir(dirname(final), { recursive: true });
     try {
       await rename(path, final);
       return;
-    } catch { /* another filesystem: copy instead */ }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EXDEV") throw err;
+    }
     const tmp = `${final}.${randomUUID()}.tmp`;
     try {
       await copyFile(path, tmp);
@@ -100,12 +102,18 @@ export class DiskStore implements BlobStore {
   }
 
   async get(key: string) {
-    const p = this.path(key);
+    // Pin the inode before reporting the size. Replacement can retire the name while a reader is waiting.
+    const handle = await open(this.path(key), "r").catch(err => {
+      if (err.code === "ENOENT") return null;
+      throw err;
+    });
+    if (!handle) return null;
     try {
-      const s = await stat(p);
-      return { stream: createReadStream(p), size: s.size };
-    } catch {
-      return null;
+      const s = await handle.stat();
+      return { stream: handle.createReadStream(), size: s.size };
+    } catch (err) {
+      await handle.close();
+      throw err;
     }
   }
 
@@ -118,12 +126,19 @@ export class DiskStore implements BlobStore {
   }
 
   async copy(from: string, to: string) {
-    await mkdir(dirname(this.path(to)), { recursive: true });
-    await copyFile(this.path(from), this.path(to));
+    const final = this.path(to);
+    await mkdir(dirname(final), { recursive: true });
+    const tmp = `${final}.${randomUUID()}.tmp`;
+    try {
+      await copyFile(this.path(from), tmp);
+      await rename(tmp, final);
+    } finally {
+      await rm(tmp, { force: true });
+    }
   }
 
   async deletePrefix(prefix: string) {
-    await rm(join(this.root, prefix), { recursive: true, force: true });
+    await rm(this.path(prefix.replace(/\/+$/, "")), { recursive: true, force: true });
   }
 
   async list(prefix: string): Promise<string[]> {
@@ -221,14 +236,21 @@ export class PgStore implements BlobStore {
     const r = (await this.pool.query<{ size: string }>(`SELECT size FROM blob_objects WHERE key = $1`, [key])).rows[0];
     if (!r) return null;
     const pool = this.pool;
+    const size = Number(r.size);
     async function* chunks() {
+      let total = 0;
       for (let idx = 0; ; idx++) {
         const row = (await pool.query<{ data: Buffer }>(`SELECT data FROM blob_chunks WHERE key = $1 AND idx = $2`, [key, idx])).rows[0];
-        if (!row) return;
+        if (!row) {
+          if (total !== size) throw new Error("incomplete stored object");
+          return;
+        }
+        total += row.data.length;
+        if (total > size) throw new Error("stored object size mismatch");
         yield row.data;
       }
     }
-    return { stream: Readable.from(chunks(), { objectMode: false }), size: Number(r.size) };
+    return { stream: Readable.from(chunks(), { objectMode: false }), size };
   }
 
   async getToFile(key: string, path: string): Promise<boolean> {

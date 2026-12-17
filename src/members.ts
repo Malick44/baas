@@ -182,7 +182,7 @@ export class Members {
       `INSERT INTO invites (org_id, email, role, token_hash, invited_by, expires_at) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id, email, role, created_at, expires_at`,
       [p.orgId, e, role, hash(token), p.memberId ?? p.tokenId, new Date(Date.now() + INVITE_MS)],
     );
-    await this.control.audit(p.memberId ? `member:${p.memberId}` : p.tokenId, p.orgId, "member.invite", r.rows[0].id, { email: e, role });
+    await this.control.audit(p.memberId ? `member:${p.memberId}` : p.tokenId, p.orgId, "member.invite", r.rows[0].id, { role });
     return { invite: r.rows[0], token };
   }
 
@@ -233,28 +233,47 @@ export class Members {
     return m as { id: string; email: string; role: Role };
   }
 
-  private async keepAnOwner(p: Principal, leaving: { id: string; role: Role }) {
-    if (leaving.role !== "owner") return;
-    const n = (await this.pool.query(`SELECT count(*)::int AS n FROM members WHERE org_id = $1 AND role = 'owner' AND id <> $2`, [p.orgId, leaving.id])).rows[0].n;
-    if (n === 0) throw new HttpError(409, "the organisation needs at least one owner member");
+  private async changeMembership(p: Principal, id: string, role: Role | null) {
+    const c = await this.pool.connect();
+    let broken = false;
+    const unguard = guard(c, () => { broken = true; });
+    try {
+      await c.query("BEGIN");
+      // Lock the organization first. All checks below see the preceding writer's committed changes.
+      await c.query("SELECT id FROM organizations WHERE id = $1 FOR UPDATE", [p.orgId]);
+      const rows = (await c.query<{ id: string; role: Role }>(
+        "SELECT id, role FROM members WHERE org_id = $1 FOR UPDATE", [p.orgId])).rows;
+      if (p.memberId && !rows.some((r) => r.id === p.memberId && r.role === p.role))
+        throw new HttpError(403, "membership changed");
+      const target = rows.find((r) => r.id === id);
+      if (!target) throw new HttpError(404, "member not found");
+      if (RANKS[target.role] > RANKS[p.role]) throw new HttpError(403, "you cannot change someone with a higher role");
+      if (target.role === "owner" && role !== "owner" && !rows.some((r) => r.role === "owner" && r.id !== id))
+        throw new HttpError(409, "the organisation needs at least one owner member");
+      if (role) await c.query("UPDATE members SET role = $1 WHERE id = $2 AND org_id = $3", [role, id, p.orgId]);
+      else await c.query("DELETE FROM members WHERE id = $1 AND org_id = $2", [id, p.orgId]);
+      await c.query("INSERT INTO audit_log (org_id, actor, action, target, meta) VALUES ($1,$2,$3,$4,$5)",
+        [p.orgId, p.memberId ? `member:${p.memberId}` : p.tokenId, role ? "member.role" : "member.remove", id, { from: target.role, to: role }]);
+      await c.query("COMMIT");
+    } catch (err) {
+      await c.query("ROLLBACK").catch(() => { broken = true; });
+      throw err;
+    } finally {
+      unguard();
+      c.release(broken);
+    }
   }
 
   async setRole(p: Principal, id: string, role: unknown) {
     ControlPlane.require(p, "admin");
     if (role !== "developer" && role !== "admin" && role !== "owner") throw new HttpError(400, "role must be developer, admin or owner");
     this.canGrant(p, role);
-    const m = await this.target(p, id);
-    if (role !== "owner") await this.keepAnOwner(p, m);
-    await this.pool.query(`UPDATE members SET role = $1 WHERE id = $2`, [role, id]);
-    await this.control.audit(p.memberId ? `member:${p.memberId}` : p.tokenId, p.orgId, "member.role", id, { from: m.role, to: role });
+    await this.changeMembership(p, id, role);
   }
 
   async remove(p: Principal, id: string) {
     if (id !== p.memberId) ControlPlane.require(p, "admin");
-    const m = await this.target(p, id);
-    await this.keepAnOwner(p, m);
-    await this.pool.query(`DELETE FROM members WHERE id = $1`, [id]); // sessions go with it
-    await this.control.audit(p.memberId ? `member:${p.memberId}` : p.tokenId, p.orgId, "member.remove", id, { email: m.email });
+    await this.changeMembership(p, id, null);
   }
 
   async changePassword(p: Principal, current: unknown, next: unknown) {

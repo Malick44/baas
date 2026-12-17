@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, realpath, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,10 +18,6 @@ import { fileURLToPath } from "node:url";
 const RUNNER = fileURLToPath(new URL("./function-runner.mjs", import.meta.url));
 const GUARD = fileURLToPath(new URL("./egress-guard.mjs", import.meta.url));
 const MAX_STDOUT = 8 * 1024 * 1024;
-
-let rootPromise: Promise<string> | undefined;
-// Node checks permissions against resolved paths, including macOS's /var -> /private/var symlink.
-const root = () => (rootPromise ??= mkdtemp(join(tmpdir(), "baas-fn-")).then((dir) => realpath(dir)));
 
 export type Invocation = {
   ref: string;
@@ -46,30 +42,36 @@ export class FunctionError extends Error {
   }
 }
 
-async function materialise(inv: Pick<Invocation, "ref" | "name" | "version" | "source">): Promise<string> {
-  const dir = join(await root(), inv.ref);
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  const file = join(dir, `${inv.name}.${inv.version}.mjs`);
-  await stat(file).catch(() => writeFile(file, inv.source, { mode: 0o600 }));
-  return file;
-}
-
 /** Parse-check a module without running it. Returns an error message, or null when the syntax is valid. */
 export async function checkSyntax(source: string): Promise<string | null> {
-  const dir = join(await root(), "_check");
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  const file = join(dir, `${Date.now()}-${Math.random().toString(36).slice(2)}.mjs`);
-  await writeFile(file, source);
-  return new Promise((resolve) => {
-    const p = spawn(process.execPath, ["--permission", `--allow-fs-read=${file}`, "--check", file], { env: {}, stdio: ["ignore", "ignore", "pipe"] });
+  return withSource(source, (file) => new Promise<string | null>((resolve, reject) => {
+    const p = spawn(process.execPath, ["--permission", `--allow-fs-read=${file}`, "--max-old-space-size=128", "--check", file],
+      { env: {}, stdio: ["ignore", "ignore", "pipe"], timeout: 10_000, killSignal: "SIGKILL" });
+    p.once("error", reject);
     let err = "";
-    p.stderr.on("data", (d) => (err += d));
+    p.stderr.on("data", (d: Buffer) => { if (err.length < 4096) err += d.toString().slice(0, 4096 - err.length); });
     p.on("close", (code) => resolve(code === 0 ? null : (err.split("\n").find((l) => /Error/.test(l)) ?? "syntax error").slice(0, 300)));
-  });
+  }));
 }
 
 export async function runFunction(inv: Invocation): Promise<Result> {
-  const file = await materialise(inv);
+  return withSource(inv.source, (file) => execute(inv, file));
+}
+
+async function withSource<T>(source: string, use: (file: string) => Promise<T>): Promise<T> {
+  // Versions restart after deletion. Never share a writable path between invocations.
+  // Resolve the temporary base before granting access to the individual file.
+  const dir = await mkdtemp(join(await realpath(tmpdir()), "baas-fn-"));
+  try {
+    const file = join(dir, "handler.mjs");
+    await writeFile(file, source, { flag: "wx", mode: 0o400 });
+    return await use(file);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+function execute(inv: Invocation, file: string): Promise<Result> {
   const child = spawn(
     process.execPath,
     ["--permission", `--allow-fs-read=${file}`, `--allow-fs-read=${RUNNER}`, `--allow-fs-read=${GUARD}`, `--max-old-space-size=${inv.memoryMb ?? 128}`, RUNNER],
@@ -98,7 +100,7 @@ export async function runFunction(inv: Invocation): Promise<Result> {
       } else out.push(d);
     });
     child.stderr.on("data", (d: Buffer) => {
-      if (err.length < 4096) err += d.toString();
+      if (err.length < 4096) err += d.toString().slice(0, 4096 - err.length);
     });
     child.on("error", (e) => finish(() => reject(new FunctionError("crash", e.message))));
     child.on("close", (code) =>

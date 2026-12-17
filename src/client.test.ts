@@ -186,7 +186,11 @@ describe("client sdk", { skip: !ADMIN && "set BAAS_TEST_PG_URL" }, () => {
     assert.deepEqual(events, ["TOKEN_REFRESHED"]);
     const refreshed = JSON.parse(store.get(`baas.auth.${new URL(url).host}`)!);
     assert.notEqual(refreshed.refresh_token, s.refresh_token); // rotated
-    await c3.auth.signOut();
+    const statuses: string[] = [];
+    c3.channel("logout").on("postgres_changes", { event: "*", table: "todos" }, () => {}).subscribe((status) => statuses.push(status));
+    await wait(() => statuses.includes("SUBSCRIBED"));
+    assert.equal((await c3.auth.signOut()).error, null);
+    assert.equal(statuses.at(-1), "CLOSED");
     assert.equal((await c3.auth.getUser()).error?.message, "Auth session missing");
     // The old refresh token no longer works.
     const dead = await (dnsFetch(`${url}/auth/v1/token?grant_type=refresh_token`, { method: "POST", headers: { apikey: keys.anon, "content-type": "application/json" }, body: JSON.stringify({ refresh_token: refreshed.refresh_token }) }));

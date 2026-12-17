@@ -25,6 +25,12 @@ const request = new Request(input.url, {
 });
 const res = await handler(request);
 if (!(res instanceof Response)) throw new Error("handler must return a Response");
-const body = Buffer.from(await res.arrayBuffer());
-if (body.length > MAX_OUT) throw new Error("response too large");
+const parts = [];
+let size = 0;
+if (res.body) for await (const part of res.body) {
+  size += part.byteLength;
+  if (size > MAX_OUT) throw new Error("response too large");
+  parts.push(Buffer.from(part));
+}
+const body = Buffer.concat(parts, size);
 process.stdout.write(JSON.stringify({ status: res.status, headers: [...res.headers], body: body.toString("base64") }));

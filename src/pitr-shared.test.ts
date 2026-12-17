@@ -68,7 +68,9 @@ describe("point-in-time recovery with the archive in the shared store", { skip: 
     assert.equal((await wal(name, A.pitr!.archiveToken("nope"), "x", "nope")).statusCode, 404, "unknown cluster");
     assert.equal((await wal(name, token, "first")).statusCode, 200);
     assert.equal((await wal(name, token, "first")).statusCode, 200, "the same file again is fine, so a retried archive_command succeeds");
+    assert.equal((await wal(name, token, "other")).statusCode, 409, "different bytes of the same length are refused");
     assert.equal((await wal(name, token, "other-contents")).statusCode, 409, "a different file under the same name is refused");
+    assert.equal((await wal(name, token, "first")).statusCode, 200, "the original file is still archived");
     await t.platform.control.pool.query(`DELETE FROM blob_objects WHERE key LIKE 'pitr/arch/wal/0000000100000000000000AA'`);
   });
 
@@ -100,7 +102,7 @@ describe("point-in-time recovery with the archive in the shared store", { skip: 
     await t.api("PATCH", "/v1/admin/clusters/main", { headers: op, body: { status: "active" } });
     await t.api("PATCH", `/v1/projects/${p.ref}`, { token: owner, body: { plan: "pro" } });
     assert.equal((await t.api("GET", `/v1/projects/${p.ref}`, { token: owner })).json.cluster, "arch");
-    const b = await t.api("POST", `/v1/projects/${p.ref}/pitr/base-backup`, { token: owner });
+    const b = await t.api("POST", "/v1/admin/clusters/arch/pitr/base-backup", { headers: op });
     assert.equal(b.status, 201, b.text);
     assert.equal(b.json.status, "complete");
     const row = (await t.platform.control.pool.query(`SELECT path FROM pitr_base_backups WHERE id = $1`, [b.json.id])).rows[0];

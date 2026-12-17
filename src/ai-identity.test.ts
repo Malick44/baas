@@ -61,6 +61,32 @@ describe("ai assistant: row-level security and identities", { skip: !ADMIN && "s
   after(() => t?.close());
 
   describe("row-level security applies by default", () => {
+    it("does not contact the model if the resolved cluster no longer matches the project", async (ctx) => {
+      const control = t.platform.control;
+      const resolve = control.resolve.bind(control);
+      ctx.mock.method(control, "resolve", async (ref: string) => {
+        const active = await resolve(ref);
+        return active && ref === R.ref ? { ...active, clusterId: "other" } : active;
+      });
+      fake.script([text("ok")]);
+      assert.equal((await ask(adm, "hello")).status, 409);
+      assert.equal(fake.requests.length, 0);
+    });
+
+    it("uses the extended protocol for both a model query and its proposal plan", async (ctx) => {
+      const submit = ctx.mock.method(pg.Query.prototype, "submit");
+      fake.script([query("select 1 as protocol_check"), propose("select 2 as protocol_check")], [text("ok")]);
+      const r = await ask(adm, "show two constants");
+      assert.equal(r.status, 200);
+      assert.equal(r.json.steps[0].ok, true);
+      assert.equal(r.json.proposals[0].validation.status, "ok");
+      const modes = submit.mock.calls.flatMap((call) => {
+        const statement = call.this as { text: string; queryMode?: string };
+        return statement.text?.includes("protocol_check") ? [statement.queryMode] : [];
+      });
+      assert.deepEqual(modes, ["extended", "extended"]);
+    });
+
     it("starts with 'everyone' mode forbidden and answers as an anonymous visitor", async () => {
       const st = (await t.api("GET", `/v1/projects/${R.ref}/ai`, { token: dev })).json;
       assert.deepEqual([st.allowBypassRls, st.defaultIdentity], [false, "anon"]);
@@ -135,7 +161,7 @@ describe("ai assistant: row-level security and identities", { skip: !ADMIN && "s
         for (const sql of attempts()) {
           const step = await runAs(as, sql);
           assert.equal(step.ok, false, `${JSON.stringify(as)} ran: ${sql}`);
-          assert.match(step.error, /permission denied for function set_config/, sql);
+          assert.match(step.error, /Query rejected for the selected identity/, sql);
         }
       }
       // Still the same person afterwards.
@@ -169,11 +195,11 @@ describe("ai assistant: row-level security and identities", { skip: !ADMIN && "s
       assert.equal(await isMember(), false);
 
       const on = await cfg(owner, true);
-      assert.deepEqual([on.status, on.json.allowBypassRls, on.json.defaultIdentity], [200, true, "service"]);
+      assert.deepEqual([on.status, on.json.allowBypassRls, on.json.defaultIdentity], [200, true, "anon"]);
       assert.equal(await isMember(), true);
 
       fake.script([query("select count(*)::int as n from public.patients"), query("select body from public.internal_notes")], [text("ok")]);
-      const all = await ask(adm, "how many patients?");
+      const all = await ask(adm, "how many patients?", { type: "service" });
       assert.deepEqual(all.json.answeredAs.type, "service");
       assert.deepEqual(all.json.steps.map((s: any) => s.rows), [[[4]], [["staff only"]]], "everything, including ungranted tables");
       assert.match(fake.requests[0]!.system[1]!, /Row-level security is ignored for this identity/);
@@ -263,7 +289,7 @@ describe("ai assistant: row-level security and identities", { skip: !ADMIN && "s
       fake.script([propose("UPDATE public.patients SET ssn = NULL WHERE owner IS NOT NULL", "Clears SSNs.")], [text("Review it.")]);
       const r = await ask(adm, "clear ssns", { type: "user", userId: alice.id });
       assert.equal(r.json.proposals.length, 1);
-      assert.deepEqual(r.json.proposals[0].validation, { status: "ok" });
+      assert.equal(r.json.proposals[0].validation.status, "unchecked");
       assert.deepEqual((await superSql("SELECT count(ssn)::int AS n FROM public.patients"))[0].n, 4, "nothing was run");
     });
   });

@@ -1,8 +1,10 @@
 import { createHash, randomBytes } from "node:crypto";
 import pg from "pg";
+import { validRedirect, validSite } from "./redirects.js";
 import { isProvider } from "./oauth.js";
 import { PLANS } from "./plans.js";
 import { ClusterRegistry } from "./clusters.js";
+import { openEnv, sealEnv, validEnv } from "./function-env.js";
 import { checkSyntax } from "./sandbox.js";
 import { dbNameOf, dropProject, newRef, provisionProject, setProjectAccess, type Project } from "./provision.js";
 import type { Vault } from "./vault.js";
@@ -69,13 +71,13 @@ const SETTINGS_KEYS = {
       (f === "require_user_verification" && typeof t === "boolean") || (f === "passwordless" && typeof t === "boolean") ||
       (f === "origins" && Array.isArray(t) && t.length <= 20 && t.every((o) => typeof o === "string" && isOrigin(o)))),
   sms_template: (v: unknown) => typeof v === "string" && v.length <= 160 && v.includes("{{ .Token }}") && !/[\r\n]/.test(v),
-  site_url: (v: unknown) => typeof v === "string" && /^https?:\/\//.test(v),
-  redirect_urls: (v: unknown) => Array.isArray(v) && v.every((x) => typeof x === "string"),
+  site_url: validSite,
+  redirect_urls: (v: unknown) => Array.isArray(v) && v.length <= 100 && v.every(validRedirect),
   cors_origins: (v: unknown) => Array.isArray(v) && v.every((x) => typeof x === "string"),
   jwt_expiry: (v: unknown) => Number.isInteger(v) && (v as number) >= 60 && (v as number) <= 604800,
   disable_signup: (v: unknown) => typeof v === "boolean",
-  function_env: (v: unknown) =>
-    v !== null && typeof v === "object" && !Array.isArray(v) && Object.entries(v).every(([k, x]) => /^[A-Z_][A-Z0-9_]{0,63}$/.test(k) && typeof x === "string" && x.length <= 4096),
+  function_env: (v: unknown) => validEnv(v),
+  function_env_patch: (v: unknown) => validEnv(v, true),
 } as const;
 
 export type Resolved = {
@@ -89,7 +91,7 @@ export type Resolved = {
   adminUrl: string;
   settings: Record<string, unknown>;
   /** Present only while the project is active. */
-  secrets?: ProjectSecrets;
+  secrets?: Omit<ProjectSecrets, "serviceKey">;
 };
 
 const hashToken = (t: string) => createHash("sha256").update(t).digest("hex");
@@ -116,7 +118,7 @@ export class ControlPlane {
 
   static require(p: Principal, min: Role): void {
     ControlPlane.requireReady(p);
-    if (RANK[p.role] < RANK[min]) throw new HttpError(403, `requires ${min} role`);
+    if (!Object.hasOwn(RANK, p.role) || RANK[p.role] < RANK[min]) throw new HttpError(403, `requires ${min} role`);
   }
 
   static requireReady(p: Principal): void {
@@ -199,13 +201,13 @@ export class ControlPlane {
       throw err;
     }
     let project: Project | undefined;
-    let lastError: unknown;
+
     for (;;) {
       try {
         project = await this.provision(adminUrl, ref);
         break;
       } catch (err) {
-        lastError = err;
+
         await dropProject(adminUrl, ref).catch(() => {});
         tried.add(cluster); // only for this creation: one failed attempt does not mark a cluster unhealthy for everyone
         let next: string | null = null;
@@ -218,7 +220,7 @@ export class ControlPlane {
     }
     if (!project) {
       await this.setStatus(ref, ["provisioning"], "failed");
-      await this.audit(p.tokenId, p.orgId, "project.create_failed", ref, { error: (lastError as Error).message });
+      await this.audit(p.tokenId, p.orgId, "project.create_failed", ref);
       throw new HttpError(500, "provisioning failed");
     }
     try {
@@ -241,7 +243,8 @@ export class ControlPlane {
   private async setStatus(ref: string, from: ProjectRow["status"][], to: ProjectRow["status"]): Promise<ProjectRow | null> {
     const r = await this.pool.query<ProjectRow>(
       `UPDATE projects SET status = $3, updated_at = now(), deleted_at = CASE WHEN $3 = 'deleted' THEN now() ELSE deleted_at END
-       WHERE ref = $1 AND status = ANY($2) RETURNING *`,
+       WHERE ref = $1 AND status = ANY($2) AND moving_to IS NULL
+       AND NOT EXISTS (SELECT 1 FROM restore_journal WHERE ref=$1) RETURNING *`,
       [ref, from, to],
     );
     return r.rows[0] ?? null;
@@ -312,18 +315,28 @@ export class ControlPlane {
   /** Soft delete: the database stays, unreachable, until purged. */
   deleteProject = (p: Principal, ref: string) => this.transition(p, ref, "owner", ["active", "paused", "failed"], "deleted", false, "delete");
 
-  async apiKeys(p: Principal, ref: string): Promise<{ anon: string; service_role?: string }> {
+  async apiKeys(p: Principal, ref: string, includeService = false): Promise<{ anon: string; service_role?: string }> {
+    if (includeService) ControlPlane.require(p, "admin");
     await this.getProject(p, ref);
-    const s = (await this.pool.query(`SELECT * FROM project_secrets WHERE ref = $1`, [ref])).rows[0];
+    const s = (await this.pool.query(`SELECT anon_key, CASE WHEN $2 THEN service_key_enc END AS service_key_enc
+      FROM project_secrets WHERE ref = $1`, [ref, includeService])).rows[0];
     if (!s) throw new HttpError(409, "project has no keys yet");
     const keys: { anon: string; service_role?: string } = { anon: s.anon_key };
-    if (p.role !== "developer") keys.service_role = this.vault.open(s.service_key_enc, ref);
+    if (includeService) {
+      keys.service_role = this.vault.open(s.service_key_enc, ref);
+      await this.audit(p.tokenId, p.orgId, "project.service_key.read", ref);
+    }
     return keys;
   }
 
-  /** Settings as the dashboard sees them: provider secrets are never returned, only whether one is set. */
-  private publicSettings(settings: Record<string, unknown>): Record<string, unknown> {
-    const out = { ...settings };
+  /** Environment values are write-only. Only project administrators see configured names. */
+  private publicSettings(p: Principal, row: { settings: Record<string, unknown>; env_names: string[] }): Record<string, unknown> {
+    const out = { ...row.settings };
+    delete out.function_env;
+    delete out.function_env_patch;
+    delete out.function_env_enc;
+    delete out.function_env_keys;
+    if ((p.role === "owner" || p.role === "admin") && row.env_names.length) out.function_env_keys = row.env_names.sort();
     const providers = out.auth_providers;
     if (isObj(providers))
       out.auth_providers = Object.fromEntries(Object.entries(providers).map(([k, v]) => {
@@ -341,19 +354,31 @@ export class ControlPlane {
 
   async getSettings(p: Principal, ref: string): Promise<Record<string, unknown>> {
     await this.getProject(p, ref);
-    return this.publicSettings((await this.pool.query(`SELECT settings FROM project_settings WHERE ref = $1`, [ref])).rows[0]?.settings ?? {});
+    const row = (await this.pool.query(`SELECT settings, ARRAY(SELECT jsonb_object_keys(function_env_enc)) AS env_names
+      FROM project_settings WHERE ref = $1`, [ref])).rows[0];
+    return row ? this.publicSettings(p, row) : {};
   }
 
   async updateSettings(p: Principal, ref: string, patch: Record<string, unknown>): Promise<Record<string, unknown>> {
     ControlPlane.require(p, "admin");
     await this.getProject(p, ref);
     for (const [k, v] of Object.entries(patch)) {
-      const ok = (SETTINGS_KEYS as Record<string, (v: unknown) => boolean>)[k];
-      if (!ok) throw new HttpError(400, `unknown setting: ${k}`);
+      if (!Object.hasOwn(SETTINGS_KEYS, k)) throw new HttpError(400, `unknown setting: ${k}`);
+      const ok = (SETTINGS_KEYS as Record<string, (v: unknown) => boolean>)[k]!;
       if (!ok(v)) throw new HttpError(400, `invalid value for ${k}`);
     }
     const cur = ((await this.pool.query(`SELECT settings FROM project_settings WHERE ref = $1`, [ref])).rows[0]?.settings ?? {}) as Record<string, unknown>;
-    const next: Record<string, unknown> = { ...patch };
+    const { function_env, function_env_patch, ...next } = patch;
+    if (function_env !== undefined && function_env_patch !== undefined)
+      throw new HttpError(400, "choose either function_env or function_env_patch");
+    const namesToRemove: string[] = [];
+    const values: Record<string, string> = {};
+    for (const [name, value] of Object.entries((function_env ?? function_env_patch ?? {}) as Record<string, string | null>)) {
+      if (value !== null && ["SUPABASE_URL", "SUPABASE_ANON_KEY", "SUPABASE_SERVICE_ROLE_KEY"].includes(name))
+        throw new HttpError(400, "reserved function variable name");
+      if (value === null) namesToRemove.push(name);
+      else values[name] = value;
+    }
     if (isObj(patch.email_templates)) {
       const merged: Record<string, unknown> = { ...(isObj(cur.email_templates) ? cur.email_templates : {}) };
       for (const [k, v] of Object.entries(patch.email_templates)) merged[k] = { ...(isObj(merged[k]) ? (merged[k] as object) : {}), ...(v as object) };
@@ -390,9 +415,14 @@ export class ControlPlane {
       if (Object.keys(merged).length > 5) throw new HttpError(400, "at most 5 custom providers per project");
       next.oidc_providers = merged;
     }
-    const r = await this.pool.query(`UPDATE project_settings SET settings = settings || $2::jsonb WHERE ref = $1 RETURNING settings`, [ref, JSON.stringify(next)]);
+    // Merge only the submitted names against the current row, even with concurrent dashboard edits.
+    const r = await this.pool.query(`UPDATE project_settings SET settings = settings || $2::jsonb,
+        function_env_enc = ((CASE WHEN $3::boolean THEN '{}'::jsonb ELSE function_env_enc END) - $4::text[]) || $5::jsonb
+      WHERE ref = $1 RETURNING settings, ARRAY(SELECT jsonb_object_keys(function_env_enc)) AS env_names`,
+      [ref, JSON.stringify(next), function_env !== undefined, namesToRemove, JSON.stringify(sealEnv(this.vault, ref, values))]);
+    if (!r.rows[0]) throw new HttpError(409, "project settings unavailable");
     await this.audit(p.tokenId, p.orgId, "project.settings", ref, { keys: Object.keys(patch) });
-    return this.publicSettings(r.rows[0].settings);
+    return this.publicSettings(p, r.rows[0]);
   }
 
   // ---- functions ----
@@ -438,12 +468,22 @@ export class ControlPlane {
 
   /** For the gateway: the deployed source, no principal involved. */
   async functionSource(ref: string, name: string) {
-    return (await this.pool.query<{ source: string; version: number; verify_jwt: boolean }>(`SELECT source, version, verify_jwt FROM functions WHERE ref = $1 AND name = $2`, [ref, name])).rows[0] ?? null;
+    const row = (await this.pool.query<{ source: string; version: number; verify_jwt: boolean; function_env_enc: Record<string, string> }>(
+      `SELECT f.source, f.version, f.verify_jwt, s.function_env_enc
+       FROM functions f JOIN project_settings s USING (ref) WHERE f.ref = $1 AND f.name = $2`, [ref, name])).rows[0];
+    if (!row) return null;
+    const { function_env_enc, ...fn } = row;
+    return { ...fn, environment: () => openEnv(this.vault, ref, function_env_enc) };
   }
 
   async auditLog(p: Principal, limit = 50) {
     ControlPlane.require(p, "admin");
-    return (await this.pool.query(`SELECT id, actor, action, target, meta, at FROM audit_log WHERE org_id = $1 ORDER BY id DESC LIMIT $2`, [p.orgId, Math.min(limit, 200)])).rows;
+    // Hide historical free-text fields too, without rewriting the stored audit trail.
+    return (await this.pool.query(`SELECT id, actor, action, target,
+        CASE action WHEN 'project.sql' THEN meta - 'statement' WHEN 'ai.ask' THEN meta - 'question'
+          WHEN 'project.create_failed' THEN meta - 'error' WHEN 'member.remove' THEN meta - 'email'
+          WHEN 'member.invite' THEN meta - 'email' ELSE meta END AS meta, at
+      FROM audit_log WHERE org_id = $1 ORDER BY id DESC LIMIT $2`, [p.orgId, Math.min(limit, 200)])).rows;
   }
 
   // ---- internal (gateway and background jobs; never exposed through the API) ----
@@ -452,7 +492,7 @@ export class ControlPlane {
   async resolve(ref: string): Promise<Resolved | null> {
     if (!/^[a-z0-9]{20}$/.test(ref)) return null;
     const r = await this.pool.query(
-      `SELECT p.status, p.plan, p.db_name, p.org_id, p.cluster_id, s.jwt_secret_enc, s.service_key_enc, s.db_password_enc, s.anon_key,
+      `SELECT p.status, p.plan, p.db_name, p.org_id, p.cluster_id, s.jwt_secret_enc, s.db_password_enc, s.anon_key,
               coalesce(ps.settings, '{}'::jsonb) AS settings
        FROM projects p LEFT JOIN project_secrets s ON s.ref = p.ref LEFT JOIN project_settings ps ON ps.ref = p.ref
        WHERE p.ref = $1`,
@@ -464,7 +504,6 @@ export class ControlPlane {
     if (row.status === "active" && row.jwt_secret_enc) {
       out.secrets = {
         jwtSecret: this.vault.open(row.jwt_secret_enc, ref),
-        serviceKey: this.vault.open(row.service_key_enc, ref),
         dbPassword: this.vault.open(row.db_password_enc, ref),
         anonKey: row.anon_key,
       };
@@ -489,19 +528,36 @@ export class ControlPlane {
   }
 
   /** Permanently drop the databases of projects deleted longer than `retentionMs` ago. Returns the refs purged. */
-  async purgeDeleted(retentionMs: number): Promise<string[]> {
+  async purgeDeleted(retentionMs: number, removeExternal?: (ref: string) => Promise<void>,
+    exclusive?: (ref: string, work: () => Promise<void>) => Promise<void>): Promise<string[]> {
     const due = (await this.pool.query<{ ref: string; org_id: string }>(
-      `SELECT ref, org_id FROM projects WHERE status = 'deleted' AND deleted_at <= now() - ($1 || ' milliseconds')::interval`,
+      `SELECT ref, org_id FROM projects p WHERE status = 'deleted' AND moving_to IS NULL AND move_cleanup IS NULL AND deleted_at <= now() - ($1 || ' milliseconds')::interval
+       AND NOT EXISTS (SELECT 1 FROM restore_journal j WHERE j.ref=p.ref)`,
       [retentionMs],
     )).rows;
     const purged: string[] = [];
     for (const { ref, org_id } of due) {
-      await dropProject(await this.adminUrlFor(ref), ref);
-      await this.pool.query(`DELETE FROM project_secrets WHERE ref = $1`, [ref]);
-      if (await this.setStatus(ref, ["deleted"], "purged")) {
-        await this.audit("system", org_id, "project.purge", ref);
-        purged.push(ref);
-      }
+      const purge = async () => {
+        // A different leader may already have finished this candidate.
+        if (exclusive && !(await this.pool.query("SELECT 1 FROM projects WHERE ref=$1 AND status='deleted' AND moving_to IS NULL AND move_cleanup IS NULL AND NOT EXISTS (SELECT 1 FROM restore_journal WHERE ref=$1)", [ref])).rowCount) return;
+        await removeExternal?.(ref);
+        await dropProject(await this.adminUrlFor(ref), ref);
+        // One statement makes control cleanup, the tombstone and its audit record atomic.
+        const result = await this.pool.query(`WITH purged AS (
+          UPDATE projects SET status='purged', updated_at=now() WHERE ref=$1 AND status='deleted'
+            AND move_cleanup IS NULL AND moving_to IS NULL AND NOT EXISTS (SELECT 1 FROM restore_journal WHERE ref=$1) RETURNING ref
+        ), cleared_functions AS (DELETE FROM functions WHERE ref IN (SELECT ref FROM purged)),
+           cleared_pipelines AS (DELETE FROM pipelines WHERE ref IN (SELECT ref FROM purged)),
+           cleared_function_logs AS (DELETE FROM function_logs WHERE ref IN (SELECT ref FROM purged)),
+           cleared_request_logs AS (DELETE FROM request_logs WHERE ref IN (SELECT ref FROM purged)),
+           cleared_settings AS (DELETE FROM project_settings WHERE ref IN (SELECT ref FROM purged)),
+           cleared_secrets AS (DELETE FROM project_secrets WHERE ref IN (SELECT ref FROM purged))
+        INSERT INTO audit_log (actor,org_id,action,target,meta)
+          SELECT 'system',$2,'project.purge',ref,'{}'::jsonb FROM purged`, [ref, org_id]);
+        if (result.rowCount) purged.push(ref);
+      };
+      if (exclusive) await exclusive(ref, purge);
+      else await purge();
     }
     return purged;
   }

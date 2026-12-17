@@ -1,7 +1,7 @@
 import pg from "pg";
 import { guard } from "./pgguard.js";
 import { HttpError, type ControlPlane, type Resolved } from "./control.js";
-import { urlFor } from "./provision.js";
+import { dbNameOf, urlFor } from "./provision.js";
 
 export type ApiRole = "anon" | "authenticated" | "service_role";
 export const API_ROLES: ReadonlySet<string> = new Set<ApiRole>(["anon", "authenticated", "service_role"]);
@@ -61,6 +61,8 @@ export class PoolManager {
 
   async pool(ref: string): Promise<{ pool: pg.Pool; url: string; project: Resolved }> {
     const project = await this.active(ref);
+    if (project.ref !== ref || project.dbName !== dbNameOf(ref))
+      throw new HttpError(503, "project database identity mismatch");
     const password = project.secrets!.dbPassword;
     // Where the database is can change (a project moved to another cluster), and then the old pool must go.
     const url = urlFor(project.adminUrl, project.dbName, { user: `authenticator_${ref}`, password });
@@ -88,7 +90,7 @@ export class PoolManager {
   }
 
   private async cancel(url: string, pid: number) {
-    const c = new pg.Client({ connectionString: url });
+    const c = new pg.Client({ connectionString: url, connectionTimeoutMillis: 2500, query_timeout: 2500 });
     c.on("error", () => {});
     try {
       await c.connect();
@@ -117,11 +119,24 @@ export class PoolManager {
       await c.query(ctx.readOnly ? "BEGIN READ ONLY" : "BEGIN");
       // Publish the caller's claims while still the project's login role, then drop to their role. The order matters:
       // when the AI assistant is enabled, anon and authenticated may not call set_config, so SQL running as them cannot rewrite these claims.
-      await c.query("SELECT set_config('request.jwt.claims', $1, true)", [JSON.stringify(ctx.claims)]);
+      const login = await c.query(`SELECT pg_catalog.set_config('request.jwt.claims', $1, true)
+        FROM pg_catalog.pg_roles
+        WHERE rolname = session_user AND current_user = session_user AND session_user = $2::name
+          AND pg_catalog.current_database() = $3::name
+          AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls OR rolinherit)`,
+        [JSON.stringify(ctx.claims), `authenticator_${ref}`, dbNameOf(ref)]);
+      if (login.rowCount !== 1) {
+        broken = true;
+        throw new HttpError(503, "project database identity mismatch");
+      }
       await c.query(`SET LOCAL ROLE ${ctx.role}`); // ctx.role is whitelisted above
       // A server-side watchdog: users may SET statement_timeout themselves, so the platform also cancels.
-      timer = setTimeout(() => void this.cancel(url, (c as unknown as { processID: number }).processID), ctx.timeoutMs ?? this.opts.queryTimeoutMs ?? 20_000);
+      timer = setTimeout(() => {
+        broken = true; // a late cancellation must never reach a subsequent caller
+        void this.cancel(url, (c as unknown as { processID: number }).processID);
+      }, ctx.timeoutMs ?? this.opts.queryTimeoutMs ?? 20_000);
       const out = await fn(c, project);
+      if (broken) throw new HttpError(408, "database operation timed out");
       await c.query("COMMIT");
       return out;
     } catch (err) {
@@ -133,6 +148,9 @@ export class PoolManager {
       throw err;
     } finally {
       if (timer) clearTimeout(timer);
+      if (!broken) {
+        try { await c.query("DISCARD ALL"); } catch { broken = true; }
+      }
       unguard();
       c.release(broken);
     }

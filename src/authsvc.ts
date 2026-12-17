@@ -29,18 +29,45 @@ export async function hashPassword(pw: string): Promise<string> {
   return `scrypt$${salt.toString("base64url")}$${h.toString("base64url")}`;
 }
 
-const DUMMY = hashPassword("dummy-password-for-timing");
-
 export async function verifyPassword(pw: string, stored: string | null): Promise<boolean> {
-  const [alg, salt, hash] = (stored ?? (await DUMMY)).split("$");
+  // Perform the same expensive work for missing accounts without creating a password hash at import.
+  const [alg, salt, hash] = stored === null
+    ? ["scrypt", Buffer.alloc(16).toString("base64url"), Buffer.alloc(32).toString("base64url")]
+    : stored.split("$");
   if (alg !== "scrypt" || !salt || !hash) return false;
   const h = await scryptAsync(pw, Buffer.from(salt, "base64url"), 32, SCRYPT);
   const want = Buffer.from(hash, "base64url");
-  return stored !== null && h.length === want.length && timingSafeEqual(h, want);
+  return h.length === want.length && timingSafeEqual(h, want) && stored !== null;
 }
 
 const hashToken = (t: string) => createHash("sha256").update(t).digest("hex");
 const EMAIL = /^[^\s@]{1,64}@[^\s@]{1,190}\.[^\s@]{2,63}$/;
+const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+
+// A rotation or MFA upgrade restarts only the idle window. Keep the original
+// (spent) row for the lifetime of its family, including on older installations.
+const LIVE_REFRESH = `NOT t.revoked AND t.created_at > now() - interval '7 days'
+  AND NOT EXISTS (SELECT 1 FROM auth.refresh_tokens first_token
+    WHERE first_token.session_id = t.session_id AND first_token.created_at <= now() - interval '30 days')`;
+
+/** One lookup for a request or a whole Realtime feed. Only claims with an
+ * active session belonging to the verified subject may retain user access. */
+export async function activeSessions(c: pg.PoolClient, claims: Record<string, unknown>[]) {
+  const ids = [...new Set(claims.map((x) => x.session_id).filter((id): id is string => typeof id === "string" && UUID.test(id)))];
+  const owners = new Map<string, string>();
+  if (ids.length) {
+    const r = await c.query<{ session_id: string; user_id: string }>(
+      `SELECT t.session_id, t.user_id FROM auth.refresh_tokens t JOIN auth.users u ON u.id = t.user_id
+       WHERE t.session_id = ANY($1::uuid[]) AND (u.banned_until IS NULL OR u.banned_until <= now()) AND ${LIVE_REFRESH}`, [ids]);
+    for (const row of r.rows) owners.set(row.session_id, row.user_id);
+  }
+  return (who: Record<string, unknown>) => typeof who.session_id === "string" && typeof who.sub === "string" && owners.get(who.session_id) === who.sub;
+}
+
+export async function sessionActive(pm: PoolManager, ref: string, claims: Record<string, unknown>) {
+  return pm.withRole(ref, { role: "service_role", claims: { role: "service_role" }, readOnly: true },
+    async (c) => (await activeSessions(c, [claims]))(claims));
+}
 
 type UserRow = {
   id: string; email: string | null; encrypted_password: string | null; email_confirmed_at: Date | null;
@@ -134,19 +161,8 @@ const TOKEN_TYPES: Record<string, "confirmation" | "recovery" | "magiclink"> = {
 const TOKEN_TTL = { confirmation: 24 * 3600_000, recovery: 3600_000, magiclink: 3600_000 };
 const TEMPLATE_OF: Record<"confirmation" | "recovery" | "magiclink", TemplateKind> = { confirmation: "confirmation", recovery: "recovery", magiclink: "magic_link" };
 
-/** Where an email link or OAuth sign-in may send the browser: the site URL's origin, or something the owner listed. */
-export function redirectAllowed(settings: Record<string, unknown>, raw: unknown): boolean {
-  if (typeof raw !== "string" || raw.length > 2000) return false;
-  let u: URL;
-  try { u = new URL(raw); } catch { return false; }
-  if (u.username || u.password) return false;
-  const site = typeof settings.site_url === "string" ? settings.site_url : "";
-  try {
-    if (site && /^https?:$/.test(u.protocol) && new URL(site).origin === u.origin) return true;
-  } catch { /* bad site_url */ }
-  const list = Array.isArray(settings.redirect_urls) ? (settings.redirect_urls as unknown[]) : [];
-  return list.some((e) => typeof e === "string" && e.length > 0 && (e === raw || (e.endsWith("*") && raw.startsWith(e.slice(0, -1)))));
-}
+import { redirectAllowed, validSite } from "./redirects.js";
+export { redirectAllowed };
 
 export class AuthService {
   private slots = new HashSlots();
@@ -187,7 +203,8 @@ export class AuthService {
   }
 
   private confirmRequired(project: Resolved) {
-    return project.settings.email_confirm === true && this.mailer.configured;
+    // A node without SMTP must still honor the project's verification policy.
+    return project.settings.email_confirm === true;
   }
 
   /** What the client library reads to decide which sign-in options to show. */
@@ -211,8 +228,20 @@ export class AuthService {
     return this.pm.withRole(ref, { role: "service_role", claims: { role: "service_role" } }, (c) => fn(c));
   }
 
-  private async session(ref: string, project: Resolved, user: UserRow, sessionId: string = randomUUID(), aal: "aal1" | "aal2" = "aal1") {
+  private async session(ref: string, project: Resolved, user: UserRow, aal: "aal1" | "aal2" = "aal1") {
     await this.ensure(ref, project); // older projects get the columns this writes (aal) the first time
+    return this.db(ref, async (c) => {
+      // Recheck the credential snapshot after waiting for concurrent reset/ban transactions.
+      const current = (await c.query<UserRow>(`SELECT * FROM auth.users WHERE id = $1 FOR UPDATE`, [user.id])).rows[0];
+      if (!current || current.encrypted_password !== user.encrypted_password || current.email !== user.email ||
+          (current.banned_until && current.banned_until > new Date()))
+        throw new AuthError(400, "invalid_credentials", "Sign in again");
+      return this.issue(c, project, current, randomUUID(), aal);
+    });
+  }
+
+  /** Called with the user row locked, in the same transaction as any token being replaced. */
+  private async issue(c: pg.PoolClient, project: Resolved, user: UserRow, sessionId: string, aal: "aal1" | "aal2") {
     const secret = project.secrets!.jwtSecret;
     const ttl = Number(project.settings.jwt_expiry ?? 3600);
     const now = Math.floor(Date.now() / 1000);
@@ -224,9 +253,7 @@ export class AuthService {
       secret,
     );
     const refresh = randomBytes(32).toString("base64url");
-    await this.db(ref, (c) =>
-      c.query(`INSERT INTO auth.refresh_tokens (token_hash, user_id, session_id, aal) VALUES ($1, $2, $3, $4)`, [hashToken(refresh), user.id, sessionId, aal]),
-    );
+    await c.query(`INSERT INTO auth.refresh_tokens (token_hash, user_id, session_id, aal) VALUES ($1, $2, $3, $4)`, [hashToken(refresh), user.id, sessionId, aal]);
     return { access_token: access, token_type: "bearer", expires_in: ttl, expires_at: now + ttl, refresh_token: refresh, user: publicUser(user) };
   }
 
@@ -244,11 +271,12 @@ export class AuthService {
     const { email, password } = this.validate(body.email, body.password, this.minPassword(project));
     const meta = body.data !== null && typeof body.data === "object" && !Array.isArray(body.data) ? body.data : {};
     const confirm = this.confirmRequired(project);
+    if (confirm) this.requireMail();
     const redirect = this.redirectFor(project, redirectTo ?? body.redirect_to);
     if (confirm) await this.ensure(ref, project);
     const user = await this.insertUser(ref, email, password, meta as object, {}, !confirm);
     if (!confirm) return this.session(ref, project, user);
-    await this.sendToken(ref, project, user, "confirmation", redirect).catch((e) => this.opts.log?.(`confirmation email to ${email} failed: ${(e as Error).message}`));
+    await this.sendToken(ref, project, user, "confirmation", redirect).catch(() => this.opts.log?.(`confirmation email failed for project ${ref}`));
     return publicUser(user);
   }
 
@@ -290,22 +318,33 @@ export class AuthService {
   async refresh(ref: string, project: Resolved, body: Record<string, unknown>) {
     const token = typeof body.refresh_token === "string" ? body.refresh_token : "";
     const h = hashToken(token);
-    const row = await this.db(ref, async (c) =>
-      (await c.query<{ user_id: string; session_id: string; aal: "aal1" | "aal2" }>(
-        `UPDATE auth.refresh_tokens SET revoked = true WHERE token_hash = $1 AND revoked = false RETURNING user_id, session_id, aal`,
-        [h],
-      )).rows[0],
-    );
-    if (!row) {
-      // A token that existed but was already used means it leaked or was replayed: end the whole session.
-      await this.db(ref, (c) =>
-        c.query(`UPDATE auth.refresh_tokens SET revoked = true WHERE session_id = (SELECT session_id FROM auth.refresh_tokens WHERE token_hash = $1)`, [h]),
-      );
-      throw new AuthError(400, "refresh_token_not_found", "Invalid Refresh Token: Refresh Token Not Found");
-    }
-    const user = await this.getUser(ref, row.user_id);
-    if (!user || (user.banned_until && user.banned_until > new Date())) throw new AuthError(400, "user_not_found", "User not found");
-    return this.session(ref, project, user, row.session_id, row.aal);
+    await this.ensure(ref, project);
+    const result = await this.db(ref, async (c) => {
+      const user = (await c.query<UserRow & { session_id: string; aal: "aal1" | "aal2" }>(
+        `SELECT u.*, t.session_id, t.aal FROM auth.users u JOIN auth.refresh_tokens t ON u.id = t.user_id
+         WHERE t.token_hash = $1 FOR UPDATE OF u`, [h])).rows[0];
+      if (!user) return null;
+      const spent = await c.query(`UPDATE auth.refresh_tokens t SET revoked = true WHERE t.token_hash = $1 AND ${LIVE_REFRESH}`, [h]);
+      if (!spent.rowCount || (user.banned_until && user.banned_until > new Date())) {
+        // Commit the family revocation before reporting an expired or replayed token.
+        await c.query(`UPDATE auth.refresh_tokens SET revoked = true WHERE session_id = $1 AND NOT revoked`, [user.session_id]);
+        return null;
+      }
+      return this.issue(c, project, user, user.session_id, user.aal);
+    });
+    if (!result) throw new AuthError(400, "refresh_token_not_found", "Invalid Refresh Token: Refresh Token Not Found");
+    return result;
+  }
+
+  private async upgradeSession(ref: string, project: Resolved, claims: Record<string, unknown>, factorId: string) {
+    return this.db(ref, async (c) => {
+      const user = (await c.query<UserRow>(`SELECT * FROM auth.users WHERE id = $1 FOR UPDATE`, [claims.sub])).rows[0];
+      if (!user || typeof claims.session_id !== "string" || !(await activeSessions(c, [claims]))(claims) ||
+          !(await c.query(`SELECT 1 FROM auth.mfa_factors WHERE user_id = $1 AND id = $2 AND status = 'verified'`, [user.id, factorId])).rowCount)
+        throw new AuthError(401, "bad_jwt", "Sign in again");
+      await c.query(`UPDATE auth.refresh_tokens SET revoked = true WHERE session_id = $1 AND NOT revoked`, [claims.session_id]);
+      return this.issue(c, project, user, claims.session_id, "aal2");
+    });
   }
 
   private async getUser(ref: string, id: string): Promise<UserRow | undefined> {
@@ -409,9 +448,7 @@ export class AuthService {
     // A wrong answer still spends the challenge (it commits above), so every guess needs a fresh challenge and the attempt limit below applies per factor.
     if (!ok) { await this.attempts.fail(key); throw bad(); }
     await this.attempts.clear(key);
-    const sessionId = typeof claims.session_id === "string" && /^[0-9a-f-]{36}$/.test(claims.session_id) ? claims.session_id : randomUUID();
-    await this.db(ref, (c) => c.query(`UPDATE auth.refresh_tokens SET revoked = true WHERE session_id = $1`, [sessionId]));
-    return this.session(ref, project, u, sessionId, "aal2");
+    return this.upgradeSession(ref, project, claims, factorId);
   }
 
 
@@ -505,9 +542,7 @@ export class AuthService {
       throw e;
     }
     await this.attempts.clear(limiterKey);
-    const sessionId = typeof claims.session_id === "string" && /^[0-9a-f-]{36}$/.test(claims.session_id) ? claims.session_id : randomUUID();
-    await this.db(ref, (c) => c.query(`UPDATE auth.refresh_tokens SET revoked = true WHERE session_id = $1`, [sessionId]));
-    return this.session(ref, project, u, sessionId, "aal2");
+    return this.upgradeSession(ref, project, claims, f.id);
   }
 
   // ---- passkeys as the only way in (no password, no code) ----
@@ -601,7 +636,7 @@ export class AuthService {
           await c.query(`UPDATE auth.users SET last_sign_in_at = now() WHERE id = $1`, [u.id]);
           return u;
         }).catch((e) => { if ((e as { code?: string }).code === "23505") throw new WebAuthnError("this passkey is already registered"); throw e; });
-        return await this.session(ref, project, user, randomUUID(), "aal2");
+        return await this.session(ref, project, user, "aal2");
       }
       const authenticatorData = b64(resp.authenticatorData), signature = b64(resp.signature);
       if (!authenticatorData || !signature) throw new WebAuthnError("the assertion is incomplete");
@@ -619,7 +654,7 @@ export class AuthService {
       if (!user) throw new WebAuthnError("this passkey is not known here");
       if (user.banned_until && user.banned_until > new Date()) throw new AuthError(400, "user_banned", "User is banned");
       await this.db(ref, (c) => c.query(`UPDATE auth.users SET last_sign_in_at = now() WHERE id = $1`, [user.id]));
-      return await this.session(ref, project, user, randomUUID(), "aal2");
+      return await this.session(ref, project, user, "aal2");
     } catch (e) {
       if (e instanceof WebAuthnError) throw bad(e.message);
       throw e;
@@ -643,17 +678,15 @@ export class AuthService {
     }
     // A signed-in user may not confirm their own address or ban themselves; those are administrator actions.
     const { email_confirm: _c, ban_duration: _b, app_metadata: _a, ...own } = body;
-    const before = await this.getUser(ref, claims.sub as string);
-    const changing = typeof own.email === "string" && before?.email?.toLowerCase() !== own.email.toLowerCase();
+    const changing = typeof own.email === "string" && self.email?.toLowerCase() !== own.email.toLowerCase();
     // With confirmation required, a new address has to be proven before it can be used to sign in.
     const confirm = changing && this.confirmRequired(project);
-    const out = await this.updateUser(ref, claims.sub as string, confirm ? { ...own, email_confirm: false } : own, this.minPassword(project));
+    if (confirm) this.requireMail();
+    const out = await this.updateUser(ref, claims.sub as string, confirm ? { ...own, email_confirm: false } : own, this.minPassword(project), claims);
     if (confirm) {
       await this.ensure(ref, project);
       const u = (await this.getUser(ref, claims.sub as string))!;
-      await this.db(ref, (c) => c.query(`UPDATE auth.users SET email_confirmed_at = NULL WHERE id = $1`, [u.id]));
-      await this.sendToken(ref, project, { ...u, email_confirmed_at: null }, "confirmation", this.redirectFor(project, undefined)).catch((e) => this.opts.log?.(`confirmation email failed: ${(e as Error).message}`));
-      return { ...out, email_confirmed_at: null, confirmed_at: null };
+      await this.sendToken(ref, project, u, "confirmation", this.redirectFor(project, undefined)).catch(() => this.opts.log?.(`confirmation email failed for project ${ref}`));
     }
     return out;
   }
@@ -662,14 +695,17 @@ export class AuthService {
     return this.opts.secureCookies === true;
   }
 
-  private async updateUser(ref: string, id: string, body: Record<string, unknown>, minLen = 6) {
+  private async updateUser(ref: string, id: string, body: Record<string, unknown>, minLen = 6, self?: Record<string, unknown>) {
     const sets: string[] = [];
     if (body.email_confirm === true) sets.push(`email_confirmed_at = coalesce(email_confirmed_at, now())`);
+    if (self && body.email_confirm === false) sets.push(`email_confirmed_at = NULL`);
     const params: unknown[] = [id];
     if (body.email !== undefined) {
       if (typeof body.email !== "string" || !EMAIL.test(body.email)) throw new AuthError(422, "validation_failed", "Unable to validate email address: invalid format");
       params.push(body.email.toLowerCase());
       sets.push(`email = $${params.length}`);
+      if (!self && body.email_confirm !== true)
+        sets.push(`email_confirmed_at = CASE WHEN email = $${params.length} THEN email_confirmed_at ELSE NULL END`);
     }
     if (body.password !== undefined) {
       const { password } = this.validate("a@b.co", body.password, minLen);
@@ -693,9 +729,23 @@ export class AuthService {
     }
     if (!sets.length) throw new AuthError(422, "validation_failed", "nothing to update");
     try {
-      const u = await this.db(ref, async (c) =>
-        (await c.query<UserRow>(`UPDATE auth.users SET ${sets.join(", ")}, updated_at = now() WHERE id = $1 RETURNING *`, params)).rows[0],
-      );
+      const u = await this.db(ref, async (c) => {
+        const updated = (await c.query<UserRow>(`UPDATE auth.users SET ${sets.join(", ")}, updated_at = now() WHERE id = $1 RETURNING *`, params)).rows[0];
+        if (!updated) return undefined;
+        // The UPDATE locked this account. Recheck after waiting so a concurrent logout/reset wins.
+        if (self && !(await activeSessions(c, [self]))(self)) throw new AuthError(401, "bad_jwt", "Sign in again");
+        const changedAddress = body.email !== undefined && (!self || self.email !== updated.email);
+        if ((changedAddress || body.password !== undefined || body.ban_duration !== undefined) &&
+            (await c.query("SELECT to_regclass('auth.one_time_tokens') AS tokens")).rows[0]?.tokens)
+          await c.query("UPDATE auth.one_time_tokens SET used_at=now() WHERE user_id=$1 AND used_at IS NULL", [id]);
+        if (body.password !== undefined || changedAddress || body.ban_duration !== undefined || body.app_metadata !== undefined) {
+          // Keep only the session performing a self-service password change (including recovery).
+          // An address change invalidates old JWT claims. Administrative changes always end all sessions.
+          const keep = changedAddress ? null : self?.session_id ?? null;
+          await c.query(`UPDATE auth.refresh_tokens SET revoked = true WHERE user_id = $1 AND NOT revoked AND session_id IS DISTINCT FROM $2::uuid`, [id, keep]);
+        }
+        return updated;
+      });
       if (!u) throw new AuthError(404, "user_not_found", "User not found");
       return publicUser(u);
     } catch (err) {
@@ -705,8 +755,11 @@ export class AuthService {
   }
 
   async logout(ref: string, claims: Record<string, unknown>) {
-    if (typeof claims.session_id === "string" && /^[0-9a-f-]{36}$/.test(claims.session_id))
-      await this.db(ref, (c) => c.query(`UPDATE auth.refresh_tokens SET revoked = true WHERE session_id = $1`, [claims.session_id]));
+    if (claims.role !== "authenticated" || typeof claims.session_id !== "string" || !UUID.test(claims.session_id)) return;
+    await this.db(ref, async (c) => {
+      await c.query(`SELECT id FROM auth.users WHERE id = $1 FOR UPDATE`, [claims.sub]);
+      await c.query(`UPDATE auth.refresh_tokens SET revoked = true WHERE session_id = $1 AND user_id = $2 AND NOT revoked`, [claims.session_id, claims.sub]);
+    });
   }
 
   // ---- email links: confirmation, password recovery, magic links ----
@@ -718,7 +771,7 @@ export class AuthService {
       return asked as string;
     }
     const site = project.settings.site_url;
-    return typeof site === "string" && /^https?:\/\//.test(site) ? site : null;
+    return typeof site === "string" && validSite(site) ? site : null;
   }
 
   private requireMail() {
@@ -743,9 +796,11 @@ export class AuthService {
     const code = String(randomInt(0, 1_000_000)).padStart(6, "0");
     await this.db(ref, async (c) => {
       // Only the newest link or code of each kind works.
+      const current = await c.query("SELECT 1 FROM auth.users WHERE id = $1 AND email = $2 FOR UPDATE", [user.id, user.email]);
+      if (!current.rowCount) throw new Error("address changed");
       await c.query(`UPDATE auth.one_time_tokens SET used_at = now() WHERE user_id = $1 AND token_type = $2 AND used_at IS NULL`, [user.id, type]);
-      await c.query(`INSERT INTO auth.one_time_tokens (user_id, token_type, token_hash, code_hash, redirect_to, expires_at) VALUES ($1, $2, $3, $4, $5, now() + ($6::int * interval '1 millisecond'))`,
-        [user.id, type, hashToken(raw), codeHash(user.id, type, code), redirectTo, TOKEN_TTL[type]]);
+      await c.query(`INSERT INTO auth.one_time_tokens (user_id, token_type, token_hash, code_hash, redirect_to, expires_at, recipient) VALUES ($1, $2, $3, $4, $5, now() + ($6::int * interval '1 millisecond'), $7)`,
+        [user.id, type, hashToken(raw), codeHash(user.id, type, code), redirectTo, TOKEN_TTL[type], user.email]);
     });
     const base = this.opts.publicUrl?.(ref) ?? "";
     const url = `${base}/auth/v1/verify?token=${raw}&type=${type === "confirmation" ? "signup" : type}`;
@@ -775,7 +830,7 @@ export class AuthService {
     await this.mailGate(ref, email);
     await this.ensure(ref, project);
     const user = await this.userByEmail(ref, email);
-    if (user) await this.sendToken(ref, project, user, "recovery", redirect).catch((e) => this.opts.log?.(`recovery email to ${email} failed: ${(e as Error).message}`));
+    if (user) await this.sendToken(ref, project, user, "recovery", redirect).catch(() => this.opts.log?.(`recovery email failed for project ${ref}`));
     return {};
   }
 
@@ -796,7 +851,7 @@ export class AuthService {
         throw e;
       });
     }
-    await this.sendToken(ref, project, user, "magiclink", redirect).catch((e) => this.opts.log?.(`magic link email to ${email} failed: ${(e as Error).message}`));
+    await this.sendToken(ref, project, user, "magiclink", redirect).catch(() => this.opts.log?.(`magic link email failed for project ${ref}`));
     return {};
   }
 
@@ -809,7 +864,7 @@ export class AuthService {
     await this.mailGate(ref, email);
     await this.ensure(ref, project);
     const user = await this.userByEmail(ref, email);
-    if (user && !user.email_confirmed_at) await this.sendToken(ref, project, user, "confirmation", redirect).catch((e) => this.opts.log?.(`confirmation email to ${email} failed: ${(e as Error).message}`));
+    if (user && !user.email_confirmed_at) await this.sendToken(ref, project, user, "confirmation", redirect).catch(() => this.opts.log?.(`confirmation email failed for project ${ref}`));
     return {};
   }
 
@@ -875,7 +930,7 @@ export class AuthService {
     await this.ensure(ref, project);
     await this.smsGate(ref, phone);
     const user = await this.insertPhoneUser(ref, phone, body.password, meta);
-    await this.sendCode(ref, project, user).catch((e) => this.opts.log?.(`text to ${phone} failed: ${(e as Error).message}`));
+    await this.sendCode(ref, project, user).catch(() => this.opts.log?.(`text delivery failed for project ${ref}`));
     return publicUser(user);
   }
 
@@ -894,7 +949,7 @@ export class AuthService {
         throw e;
       });
     }
-    await this.sendCode(ref, project, user).catch((e) => this.opts.log?.(`text to ${phone} failed: ${(e as Error).message}`));
+    await this.sendCode(ref, project, user).catch(() => this.opts.log?.(`text delivery failed for project ${ref}`));
     return {};
   }
 
@@ -959,8 +1014,17 @@ export class AuthService {
     const want = input.type === undefined || input.type === "" ? undefined : TOKEN_TYPES[String(input.type)];
     if (input.type !== undefined && input.type !== "" && !want) throw new AuthError(422, "validation_failed", "type must be signup, recovery, magiclink or email");
     await this.ensure(ref, project);
-    type Row = { user_id: string; token_type: "confirmation" | "recovery" | "magiclink"; redirect_to: string | null };
-    let row: Row | undefined;
+    type Row = { user_id: string; recipient: string; token_type: "confirmation" | "recovery" | "magiclink"; redirect_to: string | null };
+    const finish = async (c: pg.PoolClient, row: Row) => {
+      // The user is locked first on both paths, matching password and address updates.
+      const u = (await c.query<UserRow>(`UPDATE auth.users SET email_confirmed_at = coalesce(email_confirmed_at, now()),
+        last_sign_in_at = now(), updated_at = now() WHERE id = $1 AND email = $2 RETURNING *`, [row.user_id, row.recipient])).rows[0];
+      if (!u) throw gone();
+      if (u.banned_until && u.banned_until > new Date()) throw new AuthError(400, "user_banned", "User is banned");
+      const session = await this.issue(c, project, u, randomUUID(), "aal1");
+      const redirectTo = row.redirect_to && redirectAllowed(project.settings, row.redirect_to) ? row.redirect_to : null;
+      return { session, redirectTo, type: row.token_type === "confirmation" ? "signup" : row.token_type };
+    };
     if (input.email !== undefined) {
       // A six-digit code is only meaningful with the address it was sent to, and only a few guesses are allowed per code.
       if (typeof input.token !== "string" || !/^\d{6}$/.test(input.token) || typeof input.email !== "string" || !EMAIL.test(input.email)) throw gone();
@@ -968,44 +1032,40 @@ export class AuthService {
       await this.attempts.check(`code:${ref}:${email}`);
       const code = input.token;
       const out = await this.db(ref, async (c) => {
-        const u = (await c.query<{ id: string }>(`SELECT id FROM auth.users WHERE email = $1`, [email])).rows[0];
+        const u = (await c.query<{ id: string }>(`SELECT id FROM auth.users WHERE email = $1 FOR UPDATE`, [email])).rows[0];
         if (!u) return { ok: false as const };
         const t = (await c.query<Row & { id: string; code_hash: string; attempts: number }>(
-          `SELECT id, user_id, token_type, redirect_to, code_hash, attempts FROM auth.one_time_tokens
-           WHERE user_id = $1 AND used_at IS NULL AND expires_at > now() AND code_hash IS NOT NULL AND ($2::text IS NULL OR token_type = $2)
-           ORDER BY created_at DESC LIMIT 1 FOR UPDATE`, [u.id, want ?? null])).rows[0];
+          `SELECT id, user_id, token_type, redirect_to, code_hash, attempts, recipient FROM auth.one_time_tokens
+           WHERE user_id = $1 AND recipient = $3 AND used_at IS NULL AND expires_at > clock_timestamp() AND code_hash IS NOT NULL AND ($2::text IS NULL OR token_type = $2)
+           ORDER BY created_at DESC LIMIT 1 FOR UPDATE`, [u.id, want ?? null, email])).rows[0];
         if (!t || t.attempts >= MAX_CODE_TRIES) return { ok: false as const };
         const given = Buffer.from(codeHash(u.id, t.token_type, code), "hex");
         const real = Buffer.from(t.code_hash, "hex");
         if (given.length === real.length && timingSafeEqual(given, real)) {
           await c.query(`UPDATE auth.one_time_tokens SET used_at = now() WHERE id = $1`, [t.id]);
-          return { ok: true as const, row: { user_id: t.user_id, token_type: t.token_type, redirect_to: t.redirect_to } };
+          return { ok: true as const, result: await finish(c, t) };
         }
         await c.query(`UPDATE auth.one_time_tokens SET attempts = attempts + 1 WHERE id = $1`, [t.id]);
         return { ok: false as const };
       });
       if (!out.ok) { await this.attempts.fail(`code:${ref}:${email}`); throw gone(); }
-      await this.attempts.clear(`code:${ref}:${email}`);
-      row = out.row;
-    } else {
-      if (typeof input.token !== "string" || !/^[\w-]{20,100}$/.test(input.token)) throw gone();
-      row = await this.db(ref, async (c) =>
-        (await c.query<Row>(
-          `UPDATE auth.one_time_tokens SET used_at = now() WHERE token_hash = $1 AND used_at IS NULL AND expires_at > now() AND ($2::text IS NULL OR token_type = $2) RETURNING user_id, token_type, redirect_to`,
-          [hashToken(input.token as string), want ?? null],
-        )).rows[0],
-      );
+      await this.attempts.clear(`code:${ref}:${email}`).catch(() => {});
+      return out.result;
     }
-    if (!row) throw gone();
-    const u = await this.db(ref, async (c) =>
-      (await c.query<UserRow>(`UPDATE auth.users SET email_confirmed_at = coalesce(email_confirmed_at, now()), last_sign_in_at = now(), updated_at = now() WHERE id = $1 RETURNING *`, [row.user_id])).rows[0],
-    );
-    if (!u) throw gone();
-    if (u.banned_until && u.banned_until > new Date()) throw new AuthError(400, "user_banned", "User is banned");
-    const session = await this.session(ref, project, u);
-    // The redirect was checked when the link was made, but the owner may have tightened the list since.
-    const redirectTo = row.redirect_to && redirectAllowed(project.settings, row.redirect_to) ? row.redirect_to : null;
-    return { session, redirectTo, type: row.token_type === "confirmation" ? "signup" : row.token_type };
+    if (typeof input.token !== "string" || !/^[\w-]{20,100}$/.test(input.token)) throw gone();
+    const digest = hashToken(input.token);
+    return this.db(ref, async c => {
+      const owner = (await c.query<{ id: string }>(
+        `SELECT u.id FROM auth.users u JOIN auth.one_time_tokens t ON t.user_id=u.id
+          WHERE t.token_hash=$1 AND t.recipient=u.email AND t.used_at IS NULL FOR UPDATE OF u`, [digest])).rows[0];
+      if (!owner) throw gone();
+      const row = (await c.query<Row>(
+        `UPDATE auth.one_time_tokens SET used_at=now() WHERE token_hash=$1 AND user_id=$2 AND used_at IS NULL
+          AND expires_at > clock_timestamp() AND ($3::text IS NULL OR token_type=$3)
+          RETURNING user_id, recipient, token_type, redirect_to`, [digest, owner.id, want ?? null])).rows[0];
+      if (!row) throw gone();
+      return finish(c, row);
+    });
   }
 
   // ---- sign in with an outside provider ----
@@ -1141,6 +1201,9 @@ export class AuthService {
 
   /** Find or create the user for a provider identity, linking to an existing account only when the provider vouches for the address. */
   private async oauthUser(ref: string, project: Resolved, provider: string, p: Profile): Promise<UserRow> {
+    // Do not persist an unverified provider address or issue claims for it.
+    if (p.email && !p.emailVerified)
+      throw new AuthError(422, "email_exists", "Verify the address with the sign-in provider first.");
     const meta = { full_name: p.name, name: p.name, avatar_url: p.avatar, email: p.email, provider_id: p.id };
     const identityData = JSON.stringify({ ...meta, email_verified: p.emailVerified });
     return this.db(ref, async (c) => {
@@ -1151,9 +1214,8 @@ export class AuthService {
         await c.query(`UPDATE auth.identities SET identity_data = $3::jsonb, last_sign_in_at = now() WHERE provider = $1 AND provider_id = $2`, [provider, p.id, identityData]);
       } else {
         const email = p.email?.toLowerCase() ?? null;
-        const existing = email ? (await c.query<UserRow>(`SELECT * FROM auth.users WHERE email = $1`, [email])).rows[0] : undefined;
+        const existing = email ? (await c.query<UserRow>(`SELECT * FROM auth.users WHERE email = $1 FOR UPDATE`, [email])).rows[0] : undefined;
         if (existing) {
-          if (!p.emailVerified) throw new AuthError(422, "email_exists", `An account with ${email} already exists. Sign in with your password instead.`);
           if (!existing.email_confirmed_at) {
             // Someone registered this address without proving they own it. The provider just proved it, so the password they chose is removed.
             await c.query(`UPDATE auth.users SET encrypted_password = NULL, email_confirmed_at = now() WHERE id = $1`, [existing.id]);
@@ -1212,10 +1274,12 @@ export class AuthService {
   async adminRemoveFactors(ref: string, project: Resolved, id: string, factorId?: string) {
     if (!/^[0-9a-f-]{36}$/.test(id) || (factorId !== undefined && !/^[0-9a-f-]{36}$/.test(factorId))) throw new AuthError(404, "user_not_found", "User not found");
     await this.ensure(ref, project);
-    const n = await this.db(ref, async (c) => (await c.query(`DELETE FROM auth.mfa_factors WHERE user_id = $1 AND ($2::uuid IS NULL OR id = $2)`, [id, factorId ?? null])).rowCount);
-    if (!n) throw new AuthError(404, "mfa_factor_not_found", "No such factor");
-    // Sessions that were upgraded keep working until they expire; end them so a lost device cannot keep a session.
-    await this.db(ref, (c) => c.query(`UPDATE auth.refresh_tokens SET revoked = true WHERE user_id = $1 AND aal = 'aal2'`, [id]));
+    await this.db(ref, async (c) => {
+      await c.query(`SELECT id FROM auth.users WHERE id = $1 FOR UPDATE`, [id]);
+      const n = (await c.query(`DELETE FROM auth.mfa_factors WHERE user_id = $1 AND ($2::uuid IS NULL OR id = $2)`, [id, factorId ?? null])).rowCount;
+      if (!n) throw new AuthError(404, "mfa_factor_not_found", "No such factor");
+      await c.query(`UPDATE auth.refresh_tokens SET revoked = true WHERE user_id = $1 AND aal = 'aal2' AND NOT revoked`, [id]);
+    });
   }
 
   async adminDelete(ref: string, id: string) {

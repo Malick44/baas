@@ -5,8 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { runCli } from "./cli.js";
+import { PitrService } from "./pitr.js";
 import { archivingCluster, HAVE_SERVER_BINARIES } from "./pitr-testkit.js";
-import { makePlatform } from "./platform-testkit.js";
+import { BOOT, makePlatform } from "./platform-testkit.js";
 
 const ADMIN = process.env.BAAS_TEST_PG_URL;
 // On CI the binaries must be there: a skipped recovery test is not a passing one.
@@ -20,6 +21,7 @@ describe("point-in-time recovery", { skip: !HAVE_SERVER_BINARIES && "needs Postg
   let p: Awaited<ReturnType<typeof t.project>>;
   let other: Awaited<ReturnType<typeof t.project>>;
 
+  const op = { "x-bootstrap-token": BOOT };
   const rows = async (ref: string, q: string): Promise<any[][]> => {
     const j = (await t.sql(owner, ref, q)).json;
     return (Array.isArray(j) ? j : j.results).at(-1).rows;
@@ -33,7 +35,10 @@ describe("point-in-time recovery", { skip: !HAVE_SERVER_BINARIES && "needs Postg
     cluster = await archivingCluster();
     work = await mkdtemp(join(tmpdir(), "baas-pitr-work-"));
     await chmod(work, 0o755); // when the tests run as root the recovery server runs as another user, which must be able to get in
-    t = await makePlatform(cluster.url, { pitr: { archiveDir: cluster.archiveDir, baseDir: join(work, "base"), scratchDir: join(work, "scratch"), retentionDays: 7, recoveryTimeoutMs: 120_000 } });
+    t = await makePlatform(cluster.url, { pitr: {
+      archiveDir: cluster.archiveDir, baseDir: join(work, "base"), scratchDir: join(work, "scratch"),
+      retentionDays: undefined, baseEveryHours: undefined, recoveryTimeoutMs: 120_000,
+    } });
     owner = await t.org();
     p = await t.project(owner, "recover-me");
     other = await t.project(owner, "bystander");
@@ -41,9 +46,20 @@ describe("point-in-time recovery", { skip: !HAVE_SERVER_BINARIES && "needs Postg
   });
   after(async () => { await t?.close(); await cluster?.stop(); await rm(work, { recursive: true, force: true }); });
 
+  it("rejects invalid recovery durations before scheduling jobs", () => {
+    for (const key of ["retentionDays", "baseEveryHours", "recoveryTimeoutMs"]) {
+      for (const value of [0, -1, NaN, Infinity]) {
+        assert.throws(() => new PitrService(t.platform.control, t.platform.backups, {
+          archiveDir: cluster.archiveDir, scratchDir: work, [key]: value,
+        }), new RegExp(key));
+      }
+    }
+  });
+
   it("reports that archiving is on, and that there is nothing to restore from yet", async () => {
     const s = (await pitr(p.ref)).json;
     assert.equal(s.enabled, true);
+    assert.equal(s.retention_days, 7);
     assert.equal(s.archive_mode, "on");
     assert.equal(s.window, null);
     assert.equal(s.plan_allows, true);
@@ -52,15 +68,22 @@ describe("point-in-time recovery", { skip: !HAVE_SERVER_BINARIES && "needs Postg
     assert.match(early.json.error, /no base backup/);
   });
 
-  it("takes a base backup, which opens the window", async () => {
-    const b = await t.api("POST", `/v1/projects/${p.ref}/pitr/base-backup`, { token: owner });
+  it("refuses manual cluster backups for all project roles without starting a backup", async () => {
+    for (const token of [owner, await t.token(owner, "admin"), await t.token(owner, "developer")]) {
+      assert.equal((await t.api("POST", `/v1/projects/${p.ref}/pitr/base-backup`, { token })).status, 403);
+      assert.equal((await t.api("POST", "/v1/admin/clusters/main/pitr/base-backup", { token })).status, 401);
+    }
+    assert.deepEqual((await pitr(p.ref)).json.base_backups, []);
+  });
+
+  it("opens the project recovery window when an operator takes a cluster backup", async () => {
+    const b = await t.api("POST", "/v1/admin/clusters/main/pitr/base-backup", { headers: op });
     assert.equal(b.status, 201, b.text);
     assert.equal(b.json.status, "complete");
     assert.ok(Number(b.json.size_bytes) > 1_000_000);
     const s = (await pitr(p.ref)).json;
     assert.ok(s.window.earliest);
     assert.equal(s.base_backups.length, 1);
-    assert.equal((await t.api("POST", `/v1/projects/${p.ref}/pitr/base-backup`, { token: await t.token(owner, "admin") })).status, 403, "owners only");
   });
 
   let T1: string;
@@ -150,8 +173,9 @@ describe("point-in-time recovery", { skip: !HAVE_SERVER_BINARIES && "needs Postg
 
   it("takes a fresh base backup only when one is due", async () => {
     const svc = t.platform.pitr!;
+    await t.platform.control.pool.query(`UPDATE pitr_base_backups SET started_at = now() - interval '23 hours'`);
     assert.match(await svc.runScheduled(), /base backup current/);
-    await t.platform.control.pool.query(`UPDATE pitr_base_backups SET started_at = now() - interval '2 days'`);
+    await t.platform.control.pool.query(`UPDATE pitr_base_backups SET started_at = now() - interval '25 hours'`);
     assert.match(await svc.runScheduled(), /base backup taken/);
     const report = await t.platform.housekeep();
     assert.ok(typeof report.pitr === "string" && !String(report.pitr).startsWith("failed"), String(report.pitr));
@@ -163,14 +187,20 @@ describe("point-in-time recovery", { skip: !HAVE_SERVER_BINARIES && "needs Postg
     const cfg = join(cwd, "config");
     const cli = async (...argv: string[]) => {
       const out: string[] = [], err: string[] = [];
-      const code = await runCli(argv, { out: (s) => out.push(s), err: (s) => err.push(s), cwd, env: { BAAS_CONFIG_DIR: cfg } });
+      const env = { BAAS_CONFIG_DIR: cfg, ...(argv[0] === "admin" ? { BAAS_BOOTSTRAP_TOKEN: BOOT } : {}) };
+      const code = await runCli(argv, { out: (s) => out.push(s), err: (s) => err.push(s), cwd, env });
       return { code, out: out.join("\n"), err: err.join("\n") };
     };
     assert.equal((await cli("login", "--url", `http://127.0.0.1:${ports.api}`, "--token", owner)).code, 0);
     assert.equal((await cli("link", p.ref)).code, 0);
     const st = await cli("pitr", "status");
     assert.match(st.out, /restore to any moment between \S+ and now \(kept 7 days\)/);
-    assert.equal((await cli("pitr", "base-backup")).code, 0);
+    const legacy = await cli("pitr", "base-backup");
+    assert.equal(legacy.code, 1);
+    assert.match(legacy.err, /admin base-backup/);
+    const backup = await cli("admin", "base-backup", "main");
+    assert.equal(backup.code, 0, backup.err);
+    assert.match(backup.out, /Base backup .* complete/);
     const T = await now();
     await sleep(1200);
     await t.sql(owner, p.ref, "insert into public.notes (body) values ('after')");
@@ -196,7 +226,7 @@ describe("point-in-time recovery", { skip: !HAVE_SERVER_BINARIES && "needs Postg
       if (s.enabled) return; // an archiving server: nothing to assert here
       assert.equal(s.window, null);
       assert.equal((await plain.api("POST", `/v1/projects/${pp.ref}/pitr/restore`, { token: o, body: { to: new Date().toISOString() } })).status, 409);
-      const b = await plain.api("POST", `/v1/projects/${pp.ref}/pitr/base-backup`, { token: o });
+      const b = await plain.api("POST", "/v1/admin/clusters/main/pitr/base-backup", { headers: op });
       assert.equal(b.status, 500);
       assert.match(b.json.error, /not switched on/);
       assert.equal((await plain.platform.housekeep()).pitr, "off");

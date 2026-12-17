@@ -22,12 +22,13 @@
  * and baas needs the server binaries (`postgres`, `pg_basebackup`, `pg_archivecleanup`) of the SAME major version in `pgBinDir`.
  */
 import { spawn, type ChildProcess } from "node:child_process";
+import { createReadStream } from "node:fs";
 import { cp, chmod, chown, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import pg from "pg";
-import type { BackupService } from "./backup.js";
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { verifyStoredBackup, type BackupService } from "./backup.js";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import type { BlobStore } from "./blobs.js";
 import { MAIN } from "./clusters.js";
 import { ControlPlane, HttpError, type Principal } from "./control.js";
@@ -66,13 +67,24 @@ export type BaseBackup = { id: string; status: string; started_at: Date; finishe
 
 const run = (cmd: string, args: string[], env: Record<string, string> = {}, o: { uid?: number; gid?: number } = {}): Promise<{ out: string; err: string }> =>
   new Promise((resolve, reject) => {
-    const p = spawn(cmd, args, { env: { PATH: process.env.PATH ?? "", ...env }, stdio: ["ignore", "pipe", "pipe"], ...(o.uid !== undefined ? { uid: o.uid, gid: o.gid } : {}) });
+    const p = spawn(cmd, args, { env: { PATH: process.env.PATH ?? "", ...env }, timeout: 30 * 60_000, killSignal: "SIGKILL", stdio: ["ignore", "pipe", "pipe"], ...(o.uid !== undefined ? { uid: o.uid, gid: o.gid } : {}) });
     let out = "", err = "";
-    p.stdout.on("data", (d) => (out += d));
-    p.stderr.on("data", (d) => (err += d));
+    p.stdout.on("data", (d) => (out = (out + d).slice(-65536)));
+    p.stderr.on("data", (d) => (err = (err + d).slice(-4096)));
     p.on("error", (e) => reject(new Error(`${cmd} could not start: ${e.message}`)));
     p.on("close", (code) => (code === 0 ? resolve({ out, err }) : reject(new Error(`${cmd} failed (${code}): ${err.trim().split("\n").slice(-3).join(" ")}`))));
   });
+
+async function fileDigest(path: string) {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path)) hash.update(chunk);
+  return hash.digest();
+}
+
+export async function verifyRecoveryFile(path: string, expected: Buffer | null) {
+  if (!expected || !(await fileDigest(path)).equals(expected))
+    throw new HttpError(409, "recovery file lacks a matching archive digest");
+}
 
 async function chownR(dir: string, uid: number, gid: number) {
   await chown(dir, uid, gid);
@@ -104,7 +116,18 @@ export class PitrService {
     if (!opts.store && !opts.archiveDir) throw new Error("point-in-time recovery needs a WAL archive directory or a shared store");
     if (opts.archiveDir && /["'\\\n]/.test(opts.archiveDir)) throw new Error("the WAL archive path must not contain quotes, backslashes or newlines");
     this.store = opts.store;
-    this.opts = { retentionDays: 7, baseEveryHours: 24, recoveryTimeoutMs: 15 * 60_000, archiveDir: opts.archiveDir ?? "", baseDir: opts.baseDir ?? join(opts.scratchDir, "base"), ...opts };
+    // The server passes explicit undefined values for absent environment settings.
+    this.opts = {
+      ...opts,
+      retentionDays: opts.retentionDays ?? 7,
+      baseEveryHours: opts.baseEveryHours ?? 24,
+      recoveryTimeoutMs: opts.recoveryTimeoutMs ?? 15 * 60_000,
+      archiveDir: opts.archiveDir ?? "",
+      baseDir: opts.baseDir ?? join(opts.scratchDir, "base"),
+    };
+    for (const key of ["retentionDays", "baseEveryHours", "recoveryTimeoutMs"] as const) {
+      if (!Number.isFinite(this.opts[key]) || this.opts[key] <= 0) throw new Error(`PITR ${key} must be a positive finite number`);
+    }
   }
 
   private bin(n: string) {
@@ -144,7 +167,7 @@ export class PitrService {
   }
 
   private async admin<T>(t: Target, fn: (c: pg.Client) => Promise<T>): Promise<T> {
-    const c = new pg.Client({ connectionString: t.adminUrl });
+    const c = new pg.Client({ connectionString: t.adminUrl, connectionTimeoutMillis: 5000 });
     c.on("error", () => {});
     await c.connect();
     try { return await fn(c); } finally { await c.end().catch(() => {}); }
@@ -162,7 +185,7 @@ export class PitrService {
     const archive_dir_configured = t.archived;
     const enabled = archive_dir_configured && s.archive_mode !== "off" && s.archive_command_set && s.wal_level !== "minimal";
     const bases = (await this.control.pool.query<BaseBackup>(
-      `SELECT id, status, started_at, finished_at, size_bytes, error FROM pitr_base_backups WHERE cluster_id = $1 ORDER BY started_at DESC LIMIT 20`, [t.id])).rows;
+      `SELECT id, status, started_at, finished_at, size_bytes, CASE WHEN error IS NOT NULL THEN 'base backup failed' END AS error FROM pitr_base_backups WHERE cluster_id = $1 ORDER BY started_at DESC LIMIT 20`, [t.id])).rows;
     const earliest = (await this.control.pool.query<{ t: Date | null }>(`SELECT min(finished_at) AS t FROM pitr_base_backups WHERE status = 'complete' AND cluster_id = $1`, [t.id])).rows[0]!.t;
     return {
       cluster: t.id, archive_dir_configured, enabled, archive_mode: s.archive_mode, retention_days: this.opts.retentionDays,
@@ -173,50 +196,66 @@ export class PitrService {
   }
 
   async takeBaseBackup(clusterId: string = MAIN): Promise<BaseBackup> {
+    return this.backups.exclusive("base:" + clusterId, () => this.takeBaseLocked(clusterId));
+  }
+
+  private async takeBaseLocked(clusterId: string): Promise<BaseBackup> {
     const t = await this.target(clusterId);
     if (this.busy.has(t.id)) throw new HttpError(409, "a base backup or recovery is already running on this cluster");
-    this.busy.add(t.id);
     const id = (await this.control.pool.query<{ id: string }>(`INSERT INTO pitr_base_backups (status, cluster_id) VALUES ('running', $1) RETURNING id`, [t.id])).rows[0]!.id;
+    this.busy.add(t.id);
     const dir = join(this.store ? this.opts.scratchDir : t.baseDir, this.store ? `base-${id}` : id);
     const tarball = join(this.opts.scratchDir, `base-${id}.tar.gz`);
+    let publishing = false;
     try {
       const st = await this.status(t.id);
-      if (!st.enabled) throw new Error(st.archive_dir_configured ? "WAL archiving is not switched on for this Postgres server" : `cluster ${t.id} has no WAL archive directory registered (baas admin clusters update ${t.id} --archive-dir <path>)`);
+      if (!st.enabled) throw new HttpError(500, st.archive_dir_configured ? "WAL archiving is not switched on for this Postgres server" : "no WAL archive directory registered");
       await this.checkVersions(t);
       await mkdir(this.store ? this.opts.scratchDir : t.baseDir, { recursive: true, mode: 0o700 });
       const { args, env } = this.connEnv(t);
       // -X none: the WAL a backup needs is fetched from the archive at recovery time, which Postgres makes sure is complete before it returns.
-      await run(this.bin("pg_basebackup"), [...args, "-D", dir, "-F", "p", "-X", "none", "-c", "fast", "--no-sync"], env);
+      await run(this.bin("pg_basebackup"), [...args, "-D", dir, "-F", "p", "-X", "none", "-c", "fast"], env);
       const label = await readFile(join(dir, "backup_label"), "utf8");
       const startWal = /START WAL LOCATION: \S+ \(file ([0-9A-F]{24})\)/.exec(label)?.[1] ?? null;
       const finished = (await this.admin(t, (c) => c.query<{ t: Date }>(`SELECT now() AS t`))).rows[0]!.t;
       const size = await dirSize(dir);
       let where = dir;
+      let digest: Buffer | null = null;
       if (this.store) {
         // Into the shared store as one tarball, then the local copy goes: any node can recover from it.
         await run("tar", ["-czf", tarball, "-C", dir, "."]);
+        digest = await fileDigest(tarball);
         where = `${t.id}/base/${id}.tar.gz`;
         await this.store.putFile(where, tarball);
+        await verifyStoredBackup(this.store, where, digest);
         await rm(dir, { recursive: true, force: true });
       }
+      publishing = true;
       const row = (await this.control.pool.query<BaseBackup>(
-        `UPDATE pitr_base_backups SET status = 'complete', path = $2, finished_at = $3, start_wal = $4, size_bytes = $5 WHERE id = $1
-         RETURNING id, status, started_at, finished_at, size_bytes, error`, [id, where, finished, startWal, size])).rows[0]!;
+        `UPDATE pitr_base_backups SET status = 'complete', path = $2, finished_at = $3, start_wal = $4, size_bytes = $5, archive_sha256 = $6 WHERE id = $1 AND status='running'
+         RETURNING id, status, started_at, finished_at, size_bytes, error`, [id, where, finished, startWal, size, digest])).rows[0];
+      if (!row) throw new Error("base backup state changed");
       return row;
     } catch (err) {
+      if (publishing) throw new HttpError(503, "base backup publication uncertain, operator review required");
       await rm(dir, { recursive: true, force: true });
       await rm(tarball, { force: true });
       if (this.store) await this.store.delete(`${t.id}/base/${id}.tar.gz`).catch(() => {});
-      await this.control.pool.query(`UPDATE pitr_base_backups SET status = 'failed', error = $2, path = NULL WHERE id = $1`, [id, (err as Error).message.slice(0, 500)]);
-      throw new HttpError(500, `base backup failed: ${(err as Error).message.slice(0, 200)}`);
+      await this.control.pool.query(`UPDATE pitr_base_backups SET status = 'failed', error = 'base backup failed', path = NULL WHERE id = $1`, [id]);
+      if (err instanceof HttpError) throw err;
+      throw new HttpError(500, "base backup failed");
     } finally {
-      await rm(tarball, { force: true });
       this.busy.delete(t.id);
+      await rm(tarball, { force: true });
     }
   }
 
   /** Forget base backups past retention (always keeping the newest) and the WAL only they needed. */
   async prune(clusterId: string = MAIN): Promise<{ removedBackups: number }> {
+    return this.backups.exclusive("base:" + clusterId, () => this.pruneLocked(clusterId));
+  }
+
+  private async pruneLocked(clusterId: string) {
     const t = await this.target(clusterId);
     const keep = (await this.control.pool.query<{ id: string; path: string | null; start_wal: string | null; finished_at: Date }>(
       `SELECT id, path, start_wal, finished_at FROM pitr_base_backups WHERE status = 'complete' AND cluster_id = $1 ORDER BY finished_at DESC`, [t.id])).rows;
@@ -253,8 +292,8 @@ export class PitrService {
         if (!last || Date.now() - last.getTime() > this.opts.baseEveryHours * 3_600_000) { await this.takeBaseBackup(id); taken = true; }
         const { removedBackups } = await this.prune(id);
         done.push(`${id === MAIN ? "" : `${id}: `}${taken ? "base backup taken" : "base backup current"}${removedBackups ? `, ${removedBackups} old removed` : ""}`);
-      } catch (e) {
-        failed.push(`${id}: ${(e as Error).message}`); // one cluster being down must not stop the others' backups
+      } catch {
+        failed.push(`${id}: scheduled backup failed`);
       }
     }
     if (failed.length) throw new Error(`${failed.join("; ")}${done.length ? ` (${done.join("; ")})` : ""}`);
@@ -280,15 +319,32 @@ export class PitrService {
     if (got.length !== want.length || !timingSafeEqual(got, want)) throw new HttpError(401, "bad archive token");
     if (!/^(?:[0-9A-F]{24}(?:\.[0-9A-F]{8}\.backup)?|[0-9A-F]{8}\.history)$/.test(file)) throw new HttpError(400, "not a WAL file name");
     if (!(await this.control.pool.query(`SELECT 1 FROM clusters WHERE id = $1`, [clusterId])).rowCount) throw new HttpError(404, "cluster not found");
+    return this.publishWal(clusterId, file, data);
+  }
+
+  private async publishWal(clusterId: string, file: string, data: Buffer): Promise<void> {
     const key = `${clusterId}/wal/${file}`;
-    const have = await this.store!.get(key);
-    if (have) {
-      const same = have.size === data.length;
-      have.stream.destroy();
-      if (same) return;
-      throw new HttpError(409, "a different file with this name is already archived");
-    }
+    const digest = createHash("sha256").update(data).digest();
+    const verified = async () => {
+      const have = await this.store!.get(key);
+      if (!have) return false;
+      if (have.size === data.length) {
+        const archived = createHash("sha256");
+        for await (const chunk of have.stream) archived.update(chunk);
+        if (archived.digest().equals(digest)) return true;
+      } else have.stream.destroy();
+      throw new HttpError(409, "archive content does not match");
+    };
+    // Validate pre-migration files before recording their immutable digest.
+    const present = await verified();
+    const claim = await this.control.pool.query(
+      `INSERT INTO wal_claims (cluster_id, filename, digest) VALUES ($1, $2, $3)
+       ON CONFLICT (cluster_id, filename) DO UPDATE SET digest = EXCLUDED.digest
+       WHERE wal_claims.digest = EXCLUDED.digest RETURNING filename`, [clusterId, file, digest]);
+    if (!claim.rowCount) throw new HttpError(409, "WAL content differs from the archive reservation");
+    if (present) return;
     await this.store!.put(key, data);
+    if (!await verified()) throw new HttpError(503, "archive write could not be verified");
   }
 
   /** The archive_command to give a cluster's Postgres (see deploy/pitr-archive.sh), for baas reachable at `baseUrl` from the database host. */
@@ -324,6 +380,14 @@ export class PitrService {
    */
   async restore(p: Principal, ref: string, to: Date): Promise<{ restored_to: string; base_backup: string; safety_backup: string }> {
     ControlPlane.require(p, "owner");
+    await this.control.getProject(p, ref);
+    return this.backups.exclusive(ref, async lock => {
+      const project = await this.control.getProject(p, ref);
+      return this.backups.exclusive("base:" + project.cluster_id, () => this.restoreLocked(p, ref, to, lock));
+    });
+  }
+
+  private async restoreLocked(p: Principal, ref: string, to: Date, lock: pg.Client) {
     const project = await this.control.getProject(p, ref);
     if (project.status !== "active") throw new HttpError(409, `cannot restore a project that is ${project.status}`);
     if (!planOf(project.plan).pitr) throw new HttpError(403, `point-in-time recovery is not part of the ${project.plan} plan`);
@@ -336,8 +400,8 @@ export class PitrService {
     // A project that moved here has no history here from before it arrived; what came earlier lives on the cluster it left.
     const arrived = (await this.control.pool.query<{ at: Date }>(`SELECT max(at) AS at FROM audit_log WHERE action = 'project.move' AND target = $1 AND meta->>'to' = $2`, [ref, t.id])).rows[0]!.at;
     if (arrived && to < arrived) throw new HttpError(400, `this project moved onto cluster ${t.id} at ${arrived.toISOString()}, so it can only be restored to a moment after that`);
-    const base = (await this.control.pool.query<{ id: string; path: string; finished_at: Date; start_wal: string | null }>(
-      `SELECT id, path, finished_at, start_wal FROM pitr_base_backups WHERE status = 'complete' AND cluster_id = $2 AND finished_at <= $1 ORDER BY finished_at DESC LIMIT 1`, [to, t.id])).rows[0];
+    const base = (await this.control.pool.query<{ id: string; path: string; finished_at: Date; start_wal: string | null; archive_sha256: Buffer | null }>(
+      `SELECT id, path, finished_at, start_wal, archive_sha256 FROM pitr_base_backups WHERE status = 'complete' AND cluster_id = $2 AND finished_at <= $1 ORDER BY finished_at DESC LIMIT 1`, [to, t.id])).rows[0];
     if (!base) throw new HttpError(400, st.window ? `the earliest moment that can be restored is ${st.window.earliest.toISOString()}` : "no base backup exists yet");
     if (this.busy.has(t.id)) throw new HttpError(409, "a base backup or recovery is already running on this cluster");
     this.busy.add(t.id);
@@ -352,19 +416,25 @@ export class PitrService {
       if (user) await chmod(this.opts.scratchDir, 0o711); // the recovery user has to be able to reach its copy
       if (this.store) {
         // Pull the base backup and the WAL since it began out of the shared store into scratch space.
-        const tarball = `${scratch}.tar.gz`;
+        const tarball = join(scratch, "archive.tar.gz");
         await mkdir(scratch, { recursive: true, mode: 0o700 });
+        if (!base.archive_sha256) throw new HttpError(409, "shared base predates integrity tracking, operator review required");
         if (!(await this.store.getToFile(base.path, tarball))) throw new Error("the base backup is missing from the store");
+        await verifyRecoveryFile(tarball, base.archive_sha256);
         await run("tar", ["-xzf", tarball, "-C", scratch]);
         await rm(tarball, { force: true });
-        await mkdir(walCache, { recursive: true, mode: 0o755 });
+        await mkdir(walCache, { recursive: true, mode: 0o700 });
         for (const k of await this.store.list(`${t.id}/wal/`)) {
           const name = k.slice(k.lastIndexOf("/") + 1);
           if (/^[0-9A-F]{24}$/.test(name) ? name >= (base.start_wal ?? "") : /^[0-9A-F]{8}\.history$/.test(name)) {
-            await this.store.getToFile(k, join(walCache, name));
-            await chmod(join(walCache, name), 0o644);
+            const path = join(walCache, name);
+            const claim = await this.control.pool.query<{ digest: Buffer }>(
+              "SELECT digest FROM wal_claims WHERE cluster_id=$1 AND filename=$2", [t.id, name]);
+            if (!await this.store.getToFile(k, path)) throw new HttpError(409, "recovery segment missing");
+            await verifyRecoveryFile(path, claim.rows[0]?.digest ?? null);
           }
         }
+        if (user) await chownR(walCache, user.uid, user.gid);
       } else await cp(base.path, scratch, { recursive: true });
       await chmod(scratch, 0o700);
       const port = await freePort();
@@ -399,7 +469,7 @@ export class PitrService {
       let ready = false;
       while (Date.now() < deadline) {
         if (exited !== null) throw new Error(`the recovery server stopped (${exited}): ${log.trim().split("\n").slice(-3).join(" ")}`);
-        const c = new pg.Client({ host: scratch, port, user: superuser, database: "postgres" });
+        const c = new pg.Client({ host: scratch, port, user: superuser, database: "postgres", connectionTimeoutMillis: 5000 });
         c.on("error", () => {});
         try {
           await c.connect();
@@ -424,17 +494,16 @@ export class PitrService {
       await this.stopped(scratch);
 
       // Keep the way back: the state being replaced is saved as a backup first.
-      const safety = await this.backups.create(null, ref, "manual", `before point-in-time restore to ${to.toISOString()}`);
-      await this.backups.swapIn(ref, dump, p, "pitr.restore", { to: to.toISOString(), base_backup: base.id, safety_backup: safety.id });
+      const safety = await this.backups.createWhileLocked(ref, "manual", `before point-in-time restore to ${to.toISOString()}`);
+      await this.backups.swapIn(ref, dump, p, "pitr.restore", { to: to.toISOString(), base_backup: base.id, safety_backup: safety.id }, t.id, lock);
       return { restored_to: to.toISOString(), base_backup: base.id, safety_backup: safety.id };
     } catch (err) {
       if (err instanceof HttpError) throw err;
-      throw new HttpError(500, `point-in-time restore failed: ${(err as Error).message.slice(0, 300)}`);
+      throw new HttpError(500, "point-in-time restore failed");
     } finally {
       if (proc) await stopServer(proc).catch(() => {});
-      await rm(scratch, { recursive: true, force: true });
-      await rm(walCache, { recursive: true, force: true });
       this.busy.delete(t.id);
+      await Promise.all([scratch, walCache].map(path => rm(path, { recursive: true, force: true })));
     }
   }
 

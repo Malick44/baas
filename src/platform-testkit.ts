@@ -70,7 +70,7 @@ export async function makePlatform(adminUrl: string, over: Partial<PlatformConfi
     if (r.status !== 201) throw new Error(`project failed: ${r.text}`);
     const ref = r.json.ref as string;
     refs.push(ref);
-    const keys = (await api("GET", `/v1/projects/${ref}/api-keys`, { token: owner })).json;
+    const keys = (await api("POST", `/v1/projects/${ref}/api-keys/service`, { token: owner })).json;
     return { ref, anon: keys.anon as string, service: keys.service_role as string, dbUrl: urlFor(adminUrl, `proj_${ref}`) };
   }
   async function sql(owner: string, ref: string, query: string) {

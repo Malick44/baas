@@ -130,7 +130,10 @@ describe("pipelines and extensions", { skip: !ADMIN && "set BAAS_TEST_PG_URL" },
     let r = await run(c.json.id);
     assert.equal(r.json.status, "failing");
     assert.equal(r.json.consecutive_failures, 1);
-    assert.match(r.json.last_error, /500/);
+    assert.equal(r.json.last_error, "destination answered 500");
+    const failed = await t.platform.pool.query(
+      "SELECT p.last_error, d.error FROM pipelines p JOIN pipeline_deliveries d ON d.pipeline_id = p.id WHERE p.id = $1", [c.json.id]);
+    assert.deepEqual(failed.rows, [{ last_error: "destination answered 500", error: "destination answered 500" }]);
     assert.equal(r.json.delivered, 0);
 
     answer = 200;
@@ -227,7 +230,7 @@ describe("pipelines and extensions", { skip: !ADMIN && "set BAAS_TEST_PG_URL" },
     hits = [];
     const r = await run(c.json.id);
     assert.equal(r.json.status, "failing");
-    assert.match(r.json.last_error, /boolean|cast/);
+    assert.equal(r.json.last_error, "could not evaluate a pipeline filter");
     assert.equal(hits.length, 0);
     await t.api("DELETE", `${base()}/${c.json.id}`, { token: owner });
     await t.sql(owner, p.ref, "drop table public.gadgets");
@@ -255,6 +258,14 @@ describe("pipelines and extensions", { skip: !ADMIN && "set BAAS_TEST_PG_URL" },
     r = await t.api("POST", `${base()}/${c.json.id}/test`, { token: owner });
     assert.equal(r.json.ok, false);
     assert.equal(r.json.status, 503);
+    assert.equal(r.json.error, "destination answered 503");
+    await t.platform.pool.query("UPDATE pipeline_deliveries SET error = 'legacy response body' WHERE pipeline_id = $1 AND status = 503", [c.json.id]);
+    const history = await t.api("GET", `${base()}/${c.json.id}/deliveries`, { token: owner });
+    assert.equal(history.json[0].error, "destination answered 503");
+    await t.platform.pool.query("UPDATE pipelines SET last_error = 'legacy error', last_status = NULL, disabled_reason = 'legacy details', enabled = false, consecutive_failures = 3 WHERE id = $1", [c.json.id]);
+    const paused = (await t.api("GET", base(), { token: owner })).json.find((x: any) => x.id === c.json.id);
+    assert.equal(paused.last_error, "delivery failed");
+    assert.equal(paused.disabled_reason, "Paused after 3 failed deliveries in a row.");
     answer = 200;
     await t.api("DELETE", `${base()}/${c.json.id}`, { token: owner });
   });

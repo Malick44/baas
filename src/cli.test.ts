@@ -72,6 +72,10 @@ describe("cli", { skip: !ADMIN && "set BAAS_TEST_PG_URL" }, () => {
     assert.equal((await run("login", "--url", apiUrl, "--email", "cli-member@example.com", "--password", "cli-password-1", "--code", "000000")).code, 1);
     const withCode = await run("login", "--url", apiUrl, "--email", "cli-member@example.com", "--password", "cli-password-1", "--code", codeFor(enr.json.secret, stepAt(Date.now()) + 1));
     assert.equal(withCode.code, 0, withCode.err);
+    const memberSession = JSON.parse(await readFile(join(cfg, "config.json"), "utf8")).token;
+    assert.equal((await t.api("GET", "/v1/me", { token: memberSession })).status, 200);
+    assert.equal((await run("logout")).code, 0);
+    assert.equal((await t.api("GET", "/v1/me", { token: memberSession })).status, 401);
     assert.equal((await run("login", "--url", apiUrl, "--token", owner)).code, 0, "switch back");
   });
 
@@ -85,7 +89,8 @@ describe("cli", { skip: !ADMIN && "set BAAS_TEST_PG_URL" }, () => {
     assert.equal((await run("keys")).code, 1); // not linked yet
     assert.equal((await run("link", ref)).code, 0);
     assert.equal((await readFile(join(cwd, ".baas", "project"), "utf8")).trim(), ref);
-    assert.match((await run("keys")).out, /anon:\s+eyJ.*\nservice_role:\s+eyJ/);
+    assert.doesNotMatch((await run("keys")).out, /service_role/);
+    assert.match((await run("keys", "--service")).out, /anon:\s+eyJ.*\nservice_role:\s+eyJ/);
     assert.equal((await run("link", "z".repeat(20))).code, 1);
   });
 
@@ -307,13 +312,13 @@ describe("cli", { skip: !ADMIN && "set BAAS_TEST_PG_URL" }, () => {
     const a = await run("ask", "how", "many", "people?");
     assert.equal(a.code, 0);
     assert.match(a.out, /^\(answering as an anonymous visitor\)\nI could not read that table\./);
-    assert.match(a.out, /failed \(read-only\): select count\(\*\) as n from public\.people\n\s+permission denied for table people/);
+    assert.match(a.out, /failed \(read-only\): select count\(\*\) as n from public\.people\n\s+Query rejected for the selected identity/);
     assert.equal((await run("ask", "x", "--as", "all")).code, 1, "everyone mode is refused until allowed");
     assert.match((await run("ask", "x", "--as", "all")).err, /does not allow/);
-    assert.match((await run("ai", "config", "--allow-bypass-rls", "true")).out, /allowed; .*everyone by default/);
+    assert.match((await run("ai", "config", "--allow-bypass-rls", "true")).out, /allowed; .*anonymous visitor by default/);
     assert.match((await run("ai", "status")).out, /everyone mode allowed/);
     fake.script([query("select count(*) as n from public.people", "count people")], [text("There are 0 people.")]);
-    const a2 = await run("ask", "how", "many", "people?");
+    const a2 = await run("ask", "how", "many", "people?", "--as", "all");
     assert.match(a2.out, /^\(answering as everyone — row-level security ignored\)\nThere are 0 people\./);
     assert.equal((await run("ask", "x", "--as-user", "nobody@example.com")).code, 1);
     assert.equal((await run("ask", "x", "--as", "root")).code, 1);
@@ -352,5 +357,6 @@ describe("cli", { skip: !ADMIN && "set BAAS_TEST_PG_URL" }, () => {
     assert.match((await run("projects", "delete", ref)).out, /deleted/);
     assert.equal((await run("logout")).code, 0);
     assert.equal((await run("projects", "list")).code, 1);
+    assert.equal((await t.api("GET", "/v1/me", { token: owner })).status, 200);
   });
 });

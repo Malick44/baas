@@ -26,6 +26,7 @@ COPY dashboard ./dashboard
 COPY bin ./bin
 RUN mkdir -p /data/storage /data/backups /data/pitr && chown -R node:node /data
 USER node
+ENV BAAS_LISTEN_HOST=0.0.0.0
 EXPOSE 8080 8081
 HEALTHCHECK --interval=15s --timeout=3s --start-period=20s CMD node -e "fetch('http://127.0.0.1:8080/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"
 CMD ["node", "dist/server.js"]

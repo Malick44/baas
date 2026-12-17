@@ -1,5 +1,5 @@
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
-import { AuthError, type AuthService } from "./authsvc.js";
+import { AuthError, type AuthService, sessionActive } from "./authsvc.js";
 import { HttpError, type Resolved } from "./control.js";
 import { verifyJwt, type Claims } from "./keys.js";
 import { API_ROLES, type ApiRole, type PoolManager } from "./pools.js";
@@ -64,7 +64,7 @@ const CORS = {
   "access-control-allow-origin": "*",
   "access-control-allow-headers": "authorization, apikey, content-type, x-client-info, prefer, range, accept-profile, content-profile, x-upsert, accept, cache-control, x-supabase-api-version",
   "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD",
-  "access-control-expose-headers": "content-range, content-length, etag",
+  "access-control-expose-headers": "content-range, content-length, etag, x-request-id",
   "access-control-max-age": "86400",
 };
 
@@ -74,6 +74,24 @@ export function refFromHost(hostHeader: string | undefined, domain: string): str
   const host = (hostHeader ?? "").toLowerCase().replace(/:\d+$/, "");
   const m = REF_HOST.exec(host);
   return m && m[2] === domain.toLowerCase() ? m[1]! : null;
+}
+
+export async function corsHeadersFor(req: Pick<FastifyRequest, "headers">, opts: GatewayOptions): Promise<Record<string, string>> {
+  const out: Record<string, string> = { ...CORS };
+  const ref = refFromHost(req.headers.host, opts.domain);
+  const settings = ref && opts.settingsFor ? await opts.settingsFor(ref).catch(() => null) : null;
+  if (ref && opts.settingsFor && !settings) {
+    delete out["access-control-allow-origin"];
+    out.vary = "Origin";
+    return out;
+  }
+  const list = Array.isArray(settings?.cors_origins) ? (settings!.cors_origins as unknown[]).filter((x): x is string => typeof x === "string" && x.trim() !== "") : [];
+  if (settings?.cors_origins === undefined || (Array.isArray(settings.cors_origins) && !settings.cors_origins.length)) return out;
+  delete out["access-control-allow-origin"];
+  out.vary = "Origin";
+  const origin = typeof req.headers.origin === "string" ? req.headers.origin : "";
+  if (origin && ((opts.alwaysAllow ?? []).some((x) => x.toLowerCase() === origin.toLowerCase()) || list.some((x) => originMatches(x, origin)))) out["access-control-allow-origin"] = origin;
+  return out;
 }
 
 export function jsonBody(req: FastifyRequest): Record<string, unknown> {
@@ -89,7 +107,7 @@ export function jsonBody(req: FastifyRequest): Record<string, unknown> {
 }
 
 export function buildGateway(pm: PoolManager, services: GatewayServices, opts: GatewayOptions): FastifyInstance {
-  const app = Fastify({ logger: false, bodyLimit: 52_428_800, trustProxy: false });
+  const app = Fastify({ logger: false, bodyLimit: 52_428_800, trustProxy: false, requestTimeout: 60_000, keepAliveTimeout: 10_000 });
   app.removeAllContentTypeParsers();
   app.addContentTypeParser(/.*/, { parseAs: "buffer" }, (_req, body, done) => done(null, body));
 
@@ -98,30 +116,22 @@ export function buildGateway(pm: PoolManager, services: GatewayServices, opts: G
    * used from many sites). With a list, only those origins (and the dashboard) get the permission; others are simply not granted it.
    * This protects users' browsers; it does not stop a server or script from calling the API, which an API key governs.
    */
-  async function corsHeaders(req: FastifyRequest): Promise<Record<string, string>> {
-    const out: Record<string, string> = { ...CORS };
-    const ref = refFromHost(req.headers.host, opts.domain);
-    const settings = ref && opts.settingsFor ? await opts.settingsFor(ref).catch(() => null) : null;
-    const list = Array.isArray(settings?.cors_origins) ? (settings!.cors_origins as unknown[]).filter((x): x is string => typeof x === "string" && x.trim() !== "") : [];
-    if (!list.length) return out;
-    delete out["access-control-allow-origin"];
-    out.vary = "Origin";
-    const origin = typeof req.headers.origin === "string" ? req.headers.origin : "";
-    if (origin && ((opts.alwaysAllow ?? []).some((x) => x.toLowerCase() === origin.toLowerCase()) || list.some((x) => originMatches(x, origin)))) out["access-control-allow-origin"] = origin;
-    return out;
-  }
+  const corsHeaders = (req: FastifyRequest) => corsHeadersFor(req, opts);
 
   app.setErrorHandler(async (err: Error & { statusCode?: number }, req, reply) => {
     reply.headers(await corsHeaders(req));
     if (err instanceof AuthError) return reply.code(err.status).send({ code: err.status, error_code: err.errorCode, msg: err.message });
     if (err instanceof HttpError) return reply.headers(err.headers ?? {}).code(err.status).send({ message: err.message });
-    if (err.statusCode && err.statusCode < 500) return reply.code(err.statusCode).send({ message: err.message });
+    if (err.statusCode && err.statusCode >= 400 && err.statusCode < 500) return reply.code(err.statusCode).send({ message: "invalid request" });
     // Malformed input that reached the database (bad bytes, out-of-range values) is the caller's mistake, not ours.
     if (/^22/.test((err as { code?: string }).code ?? "")) return reply.code(400).send({ message: "invalid input" });
     return reply.code(500).send({ message: "internal error" });
   });
 
   app.addHook("onRequest", async (req, reply) => {
+    reply.header("x-request-id", req.id);
+    if (req.url.startsWith("/storage/v1/") || req.url.startsWith("/auth/v1/") || req.url.startsWith("/rest/v1"))
+      reply.header("cache-control", "private, no-store");
     reply.headers(await corsHeaders(req));
     if (req.method === "OPTIONS") return reply.code(204).send();
     if (req.url === "/healthz") return;
@@ -170,7 +180,7 @@ export function buildGateway(pm: PoolManager, services: GatewayServices, opts: G
       claims = { role: "anon", exp: Math.floor(Date.now() / 1000) + 60 };
     } else throw new HttpError(401, "No API key found in request");
     if (!API_ROLES.has(claims.role)) throw new HttpError(401, "unsupported role in JWT");
-    if (claims.role === "authenticated" && (typeof claims.sub !== "string" || !/^[0-9a-f-]{36}$/.test(claims.sub))) throw new HttpError(401, "user JWT is missing sub");
+    if (claims.role === "authenticated" && !(await sessionActive(pm, ref, claims))) throw new HttpError(401, "invalid or expired session");
     return { ref, project, who: { role: claims.role as ApiRole, claims } };
   }
 

@@ -60,7 +60,7 @@ describe("platform ops", { skip: !ADMIN && "set BAAS_TEST_PG_URL" }, () => {
     it("is atomic and reports errors clearly", async () => {
       const bad = await t.sql(owner, p.ref, "CREATE TABLE public.half (id int); SELECT * FROM nope");
       assert.equal(bad.status, 400);
-      assert.match(bad.json.error, /nope/);
+      assert.match(bad.json.error, /Database rejected statement/);
       assert.equal((await t.sql(owner, p.ref, "SELECT to_regclass('public.half')")).json.results[0].rows[0][0], null);
       assert.equal((await t.sql(owner, p.ref, "")).status, 400);
       assert.equal((await t.api("POST", `/v1/projects/${p.ref}/sql`, { token: owner, body: {} })).status, 400);
@@ -116,9 +116,14 @@ describe("platform ops", { skip: !ADMIN && "set BAAS_TEST_PG_URL" }, () => {
       assert.deepEqual((await t.gw(p.ref, "GET", "/rest/v1/secrets", { key: p.anon })).json.map((r: any) => r.v), ["shown"]);
     });
 
-    it("audits SQL statements", async () => {
+    it("audits SQL outcome counts without storing query text", async () => {
+      assert.equal((await t.sql(owner, p.ref, "SELECT 1 AS audit_column")).status, 200);
+      const saved = await t.platform.pool.query(
+        "SELECT meta FROM audit_log WHERE action = 'project.sql' AND target = $1 ORDER BY id DESC LIMIT 1", [p.ref]);
+      assert.deepEqual(saved.rows[0].meta, { result_count: 1, truncated: false });
       const log = (await t.api("GET", "/v1/audit-log", { token: owner })).json;
-      assert.ok(log.some((e: any) => e.action === "project.sql" && e.target === p.ref));
+      const entry = log.find((e: any) => e.action === "project.sql" && e.target === p.ref);
+      assert.deepEqual(entry.meta, saved.rows[0].meta);
     });
   });
 
@@ -297,7 +302,20 @@ describe("platform ops", { skip: !ADMIN && "set BAAS_TEST_PG_URL" }, () => {
       assert.equal((await t.api("GET", `/v1/projects/${b.ref}/backups`, { token: await t.org() })).status, 404);
     });
 
-    it("restores data, users and structure while keeping the project's keys working", async () => {
+    it("rejects another node's concurrent restore before staging a database", async () => {
+      const id = (await t.api("GET", `/v1/projects/${b.ref}/backups`, { token: owner })).json[0].id;
+      const lock = new pg.Client({ connectionString: ADMIN });
+      await lock.connect();
+      try {
+        await lock.query("SELECT pg_advisory_lock(727002, hashtext($1))", [b.ref]);
+        const res = await t.api("POST", `/v1/projects/${b.ref}/backups/${id}/restore`, { token: owner });
+        assert.equal(res.status, 409);
+      } finally {
+        await lock.end();
+      }
+    });
+
+    it("restores data and users while invalidating old sessions and preserving project keys", async () => {
       const id = (await t.api("GET", `/v1/projects/${b.ref}/backups`, { token: owner })).json[0].id;
       await t.sql(owner, b.ref, "DELETE FROM public.docs; DROP TABLE public.items IF EXISTS; INSERT INTO public.docs (body) VALUES ('later')").catch(() => {});
       await t.sql(owner, b.ref, "DELETE FROM public.docs; INSERT INTO public.docs (body) VALUES ('later'); CREATE TABLE public.extra (x int)");
@@ -307,6 +325,10 @@ describe("platform ops", { skip: !ADMIN && "set BAAS_TEST_PG_URL" }, () => {
       assert.equal((await t.api("POST", `/v1/projects/${b.ref}/backups/${id}/restore`, { token: admin_ })).status, 403); // owner only
       const r = await t.api("POST", `/v1/projects/${b.ref}/backups/${id}/restore`, { token: owner });
       assert.equal(r.status, 200, r.text);
+      assert.equal((await t.gw(b.ref, "GET", "/auth/v1/user", { token: user.access_token })).status, 401);
+      assert.equal((await t.gw(b.ref, "POST", "/auth/v1/token?grant_type=refresh_token", {
+        key: b.anon, body: { refresh_token: user.refresh_token },
+      })).status, 400);
 
       const docs = (await t.gw(b.ref, "GET", "/rest/v1/docs?order=id", { key: b.anon })).json;
       assert.deepEqual(docs.map((d: any) => d.body), ["one", "two"]);
