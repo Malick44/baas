@@ -216,6 +216,9 @@ describe("several Postgres clusters", { skip: (!ADMIN || !HAVE_SERVER_BINARIES) 
     // A target that cannot be reached: the move fails and the project carries on exactly as before.
     await t.sql(owner, p.ref, "create table public.keep (n int); insert into public.keep values (7)");
     assert.equal((await add({ id: "c3", admin_url: c3.url })).status, 201);
+    assert.equal((await t.api("DELETE", "/v1/admin/clusters/c3", { headers: op })).status, 204, "empty cluster");
+    assert.equal((await t.api("DELETE", "/v1/admin/clusters/c3", { headers: op })).status, 404);
+    assert.equal((await add({ id: "c3", admin_url: c3.url })).status, 201);
     await c3.stop();
     const failed = await move(p.ref, "c3");
     assert.equal(failed.status, 500, failed.text);
@@ -290,8 +293,10 @@ describe("several Postgres clusters", { skip: (!ADMIN || !HAVE_SERVER_BINARIES) 
   it("removes a cluster only when nothing lives on it", async () => {
     assert.equal((await t.api("DELETE", "/v1/admin/clusters/main", { headers: op })).status, 400);
     assert.equal((await t.api("DELETE", "/v1/admin/clusters/c2", { headers: op })).status, 409, "projects still live there");
-    assert.equal((await t.api("DELETE", "/v1/admin/clusters/c3", { headers: op })).status, 204, "c3 was never used");
-    assert.equal((await t.api("DELETE", "/v1/admin/clusters/c3", { headers: op })).status, 404);
-    assert.deepEqual((await clusters()).json.map((c: any) => c.id), ["main", "c2"]);
+    assert.equal((await t.api("DELETE", "/v1/admin/clusters/c3", { headers: op })).status, 409, "failed move requires destination review");
+    const moves = await t.api("GET", "/v1/admin/moves", { headers: op });
+    assert.equal(moves.status, 200);
+    assert.ok(moves.json.some((m: { move_cleanup: string | null }) => m.move_cleanup === "c3"));
+    assert.deepEqual((await clusters()).json.map((c: any) => c.id), ["main", "c2", "c3"]);
   });
 });

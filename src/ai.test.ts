@@ -522,7 +522,10 @@ describe("ai assistant", { skip: !ADMIN && "set BAAS_TEST_PG_URL" }, () => {
       await t.api("POST", `/v1/projects/${B.ref}/ai/enable`, { token: adm });
       await t.api("PUT", `/v1/projects/${B.ref}/ai/config`, { token: owner, body: { allowBypassRls: true } });
       fake.script([text("ok")]);
-      await ask(adm, B.ref, "tables?");
+      const answer = await t.api("POST", `/v1/projects/${B.ref}/ai/ask`, {
+        token: adm, body: { question: "tables?", as: { type: "service" } },
+      });
+      assert.equal(answer.status, 200);
       assert.match(fake.requests[0]!.system[1]!, /only_in_b/);
       assert.ok(!/orders|customers/.test(fake.requests[0]!.system[1]!));
       fake.script([text("ok")]);

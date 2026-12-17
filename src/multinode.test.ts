@@ -169,13 +169,13 @@ describe("several baas processes on one control database", { skip: !ADMIN && "se
     for (;;) { const n = await claim(1000, 2500, 2); if (n === 0) break; rest += n; }
     assert.equal(rest, 100, "it starts from what metering already counted today");
 
-    // Not reachable: the node answers from its own share of the limit.
+    // An unreachable ledger must not mint a new local share on each node.
     const p = await project("rate-fallback", "free");
     const resolved = (await A.dir.get(p.ref))!;
     const dead = new UsageService({ pool: { query: async () => { throw new Error("down"); } } } as never, ADMIN!, undefined, () => 1_000_000, () => 2);
     let ok = 0;
-    for (let i = 0; i < 70; i++) { try { await dead.admit(p.ref, resolved, request); ok++; } catch (e) { assert.equal((e as { status: number }).status, 429); } }
-    assert.equal(ok, 20, "its half of the burst");
+    for (let i = 0; i < 70; i++) { try { await dead.admit(p.ref, resolved, request); ok++; } catch (e) { assert.equal((e as { status: number }).status, 503); } }
+    assert.equal(ok, 0, "no requests admitted without a shared grant");
     await dead.stop();
 
     // And the coordinator feeds it the live count: two nodes beating means two.

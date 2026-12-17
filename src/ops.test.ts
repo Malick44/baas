@@ -6,6 +6,7 @@ import { after, before, describe, it } from "node:test";
 import pg from "pg";
 import { PLANS } from "./plans.js";
 import { makePlatform, PG_BIN } from "./platform-testkit.js";
+import { BackupService } from "./backup.js";
 
 const ADMIN = process.env.BAAS_TEST_PG_URL;
 
@@ -398,12 +399,12 @@ describe("platform ops", { skip: !ADMIN && "set BAAS_TEST_PG_URL" }, () => {
     });
 
     it("records a failed backup row when pg_dump cannot run", async () => {
-      const bad = new (t.platform.backups.constructor as any)(t.platform.control, { dir: join(t.root, "x"), pgBinDir: "/nonexistent" });
+      const bad = new BackupService(t.platform.control, { controlUrl: t.controlUrl, dir: join(t.root, "x"), pgBinDir: "/nonexistent" });
       const q = await t.project(owner, "nodump");
       await assert.rejects(bad.create(null, q.ref, "manual"), /backup failed/);
       const row = (await t.platform.pool.query(`SELECT status, error FROM backups WHERE ref = $1`, [q.ref])).rows[0];
       assert.equal(row.status, "failed");
-      assert.match(row.error, /could not start/);
+      assert.equal(row.error, "backup failed", "internal tool diagnostics are withheld");
     });
   });
 

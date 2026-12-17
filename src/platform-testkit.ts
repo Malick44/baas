@@ -94,5 +94,5 @@ export async function makePlatform(adminUrl: string, over: Partial<PlatformConfi
     await rm(root, { recursive: true, force: true });
   }
 
-  return { platform, api, gw, org, token, project, sql, close, root, refs };
+  return { platform, controlUrl: urlFor(adminUrl, ctlDb), api, gw, org, token, project, sql, close, root, refs };
 }
