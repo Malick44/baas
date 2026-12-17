@@ -1684,6 +1684,24 @@ describe("dashboard in a real browser", { skip: !ADMIN && "set BAAS_TEST_PG_URL"
     await np.click("#menu-mfa");
     await np.waitForSelector("canvas#mfa-qr");
     await np.waitForSelector("#mfa-open");
+    assert.match(await np.innerText("#mfa-setup"), /Microsoft Authenticator/);
+    assert.match(await np.innerText("#mfa-setup"), /Other account/);
+    for (const [platform, url] of [
+      ["ios", "https://apps.apple.com/us/app/microsoft-authenticator/id983156458"],
+      ["android", "https://play.google.com/store/apps/details?id=com.azure.authenticator"],
+    ] as const) {
+      const store = np.locator("#mfa-" + platform);
+      assert.equal(await store.getAttribute("href"), url);
+      assert.equal(await store.getAttribute("rel"), "noopener noreferrer");
+      assert.equal(await store.getAttribute("target"), "_blank");
+    }
+    const desktop = np.viewportSize()!;
+    for (const width of [375, 412]) {
+      await np.setViewportSize({ width, height: 780 });
+      assert.ok(await np.locator("#mfa-setup").evaluate(el => el.scrollWidth <= el.clientWidth));
+      assert.ok(await np.locator("#mfa-qr").evaluate(el => el.getBoundingClientRect().width >= 200));
+    }
+    await np.setViewportSize(desktop);
     if (await np.isVisible("#mfa-secret code")) throw new Error("Manual enrollment key visible by default");
     await np.click("#mfa-manual summary");
     await np.waitForSelector("#mfa-secret code");
