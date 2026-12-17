@@ -172,9 +172,9 @@ See the [security fix tracker](SECURITY_FIX_PLAN.md) for outstanding risks and r
 
 After the test and Compose smoke jobs succeed on a push to `main`, the [CI workflow](.github/workflows/ci.yml) uses the `main-deploy` environment. Only this job receives repository write permission. The [promotion script](scripts/deploy-main.mjs) checks that the tested SHA still matches the tip of `main` and fast-forwards the existing `production` branch. It skips stale or duplicate promotions and refuses divergent history. Run `node --test scripts/deploy-main.test.mjs` for offline tests.
 
-Coolify's GitHub App receives the push webhook for `production` and deploys that revision. Keep automatic deployments on this branch only. Direct pushes to `production` bypass CI. Never push to it manually. GitHub stores no Coolify credential for this workflow. The repository variable `MAIN_DEPLOY_ENABLED=true` enables promotion. Removing it pauses future promotions. It does not stop an in-progress deployment.
+Coolify builds the `production` branch. Set Auto deploy to External workflow, with direct push deployments disabled. CI calls the Coolify Cloud deploy API for the environment variable `COOLIFY_APP_UUID` using the environment secret `COOLIFY_DEPLOY_TOKEN`. Grant only Deploy on the BaaS production application. Renew the token before expiry. The repository variable `MAIN_DEPLOY_ENABLED=true` enables promotion. Removing it pauses future promotions without interrupting a deployment in progress.
 
-A successful promotion confirms the Git ref update. Verify the deployment SHA and container health in Coolify. If delivery fails, verify the production SHA before redeploying from Coolify. For rollback use a tested revert on main with a compatible database or restore the matching snapshot. Tag releases remain independent.
+A successful job confirms that Coolify accepted the request. Verify the revision and container health in Coolify. If the request failed after promotion, check Coolify history for a prior deployment before rerunning the job. A manual rerun resubmits the webhook only when the tested SHA is still current. Never push directly to `production`. For rollback use a tested revert on main with a compatible database or restore the matching snapshot. Tag releases remain independent.
 
 ### P0 compatibility changes
 

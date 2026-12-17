@@ -103,4 +103,6 @@ jobs:
       - name: Submit the tested revision if still current
         env:
           GH_TOKEN: ${{ github.token }}
+          COOLIFY_APP_UUID: ${{ vars.COOLIFY_APP_UUID }}
+          COOLIFY_DEPLOY_TOKEN: ${{ secrets.COOLIFY_DEPLOY_TOKEN }}
         run: node scripts/deploy-main.mjs
