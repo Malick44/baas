@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import type { ProjectAdmin } from "./admin-sql.js";
+import { stageSnapshot } from "./snapshot.js";
 import type { AiAssistant } from "./ai/assistant.js";
 import type { BackupService } from "./backup.js";
 import type { PitrService } from "./pitr.js";
@@ -385,6 +386,18 @@ export function buildApi(control: ControlPlane, bootstrapToken: string, ops: Api
       await control.audit(actor.tokenId, actor.orgId, action, current.ref, { method: req.method });
       return current;
     };
+    if (ops.admin) {
+      app.post<{ Params: { ref: string } }>("/v1/projects/:ref/snapshot", {
+        bodyLimit: 16 * 1024 * 1024,
+        onRequest: async req => { await dashboard(req, "project.snapshot.stage"); },
+      }, async req => {
+        const actor = await principal(req);
+        const target = await dashboardProject(control, pm, actor, refParam(req));
+        const totals = await stageSnapshot(pm, target, req.body);
+        await control.audit(actor.tokenId, actor.orgId, "project.snapshot.verified", target.ref, totals);
+        return totals;
+      });
+    }
     if (ops.storage) {
       const storage = ops.storage;
       app.register(async scoped => {

@@ -1196,6 +1196,29 @@ function resultTable(r) {
     h("p", { class: "muted" }, `${r.rows.length}${r.truncated ? "+" : ""} row${r.rows.length === 1 ? "" : "s"}${r.truncated ? " (output truncated)" : ""}`));
 }
 
+async function importSnapshot(out) {
+  const { ref, name } = S.project;
+  const guard = responseGuard(S, () => drafts);
+  const file = h("input", { type: "file", required: true, accept: ".json", id: "snapshot-file" });
+  const totals = await dialog("Stage a private snapshot", () => h("div", { class: "stack" },
+    h("p", null, "Destination ", h("strong", null, name), " · ", ref),
+    h("p", { class: "muted" }, "Choose a BaaS snapshot up to 16 MiB. This requires an empty project. Rows and files stay in the private import_stage schema. Sign-ins and public access stay unchanged."),
+    h("label", { class: "field" }, "Snapshot file", file)), {
+    confirmLabel: "Stage and verify",
+    onSubmit: async () => {
+      const selected = file.files[0];
+      if (!selected || selected.size > 16 * 1024 * 1024) throw new Error("Choose a snapshot up to 16 MiB.");
+      let bundle;
+      try { bundle = JSON.parse(await selected.text()); } catch { throw new Error("Invalid snapshot file."); }
+      guard();
+      if (S.project?.ref !== ref || bundle?.target !== ref || bundle.version !== 1) throw new Error("Check the snapshot version and destination project.");
+      return api("POST", `/v1/projects/${ref}/snapshot`, bundle);
+    },
+  });
+  if (totals && out.isConnected) out.replaceChildren(h("p", { class: "notice", id: "snapshot-result" },
+    `Staged and verified ${totals.records} records in ${totals.collections} collections and ${totals.files} files (${totals.bytes} bytes). No live tables changed.`));
+}
+
 async function sql(body) {
   const pageDrafts = drafts, hist = pageDrafts.history;
   const prefill = pageDrafts.sql || null;
@@ -1223,6 +1246,7 @@ async function sql(body) {
     h("div", { class: "row between" }, h("h2", null, "SQL editor"), h("div", { class: "row" }, snip, h("button", { id: "run-sql", class: "primary", onclick: run }, "Run ⌘/Ctrl+Enter"))),
     h("p", { class: "muted" }, "Runs as the project's service_role in one transaction. Nothing is exposed through the API until you grant it to anon or authenticated."),
     editor, out,
+    ["owner", "admin"].includes(S.me.role) && h("div", { class: "row" }, h("button", { id: "stage-snapshot", onclick: () => importSnapshot(out) }, "Stage private snapshot")),
     hist.length > 1 && h("details", null, h("summary", null, "History"), hist.slice(1).map((q) => h("pre", { class: "clickable", onclick: () => { editor.value = q; } }, truncate(q, 300))))));
 }
 
